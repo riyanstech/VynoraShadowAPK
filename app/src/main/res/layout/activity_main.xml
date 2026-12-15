@@ -15,9 +15,7 @@
         android:paddingTop="40dp"
         android:paddingBottom="40dp">
 
-        <!-- =====================================================
-             HEADER: Typography-First (Clean & Professional)
-             ===================================================== -->
+        <!-- ==================== HEADER ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -62,9 +60,7 @@
                 android:textStyle="bold" />
         </LinearLayout>
 
-        <!-- =====================================================
-             STATUS CARD (Neon Red Glow)
-             ===================================================== -->
+        <!-- ==================== STATUS CARD ==================== -->
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/card_status"
             android:layout_width="match_parent"
@@ -123,7 +119,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-condensed"
-                        android:text="Belum Terhubung"
+                        android:text="Not Connected"
                         android:textColor="#FF3366"
                         android:textSize="20sp"
                         android:textStyle="bold|italic" />
@@ -134,7 +130,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:fontFamily="sans-serif"
-                        android:text="Scan QR atau tempel link pairing"
+                        android:text="Scan the QR code from Telegram to begin"
                         android:textColor="#A0B2D1"
                         android:textSize="12sp" />
 
@@ -164,9 +160,7 @@
             </androidx.constraintlayout.widget.ConstraintLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- =====================================================
-             SECTION TITLE: FITUR UTAMA
-             ===================================================== -->
+        <!-- ==================== SECTION: MAIN FEATURES ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -184,15 +178,13 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-condensed"
-                android:text="Fitur Utama"
+                android:text="Main Features"
                 android:textColor="#FFFFFF"
                 android:textSize="22sp"
                 android:textStyle="bold|italic" />
         </LinearLayout>
 
-        <!-- =====================================================
-             CARD 1: IZIN
-             ===================================================== -->
+        <!-- ==================== CARD 1: PERMISSIONS ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -223,7 +215,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-condensed"
-                        android:text="1. Izin Akses Perangkat"
+                        android:text="1. Grant Device Permissions"
                         android:textColor="#FFFFFF"
                         android:textSize="18sp"
                         android:textStyle="bold" />
@@ -233,7 +225,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:fontFamily="sans-serif"
-                        android:text="Aplikasi membutuhkan izin kamera, mikrofon, file, dan notifikasi."
+                        android:text="The app needs camera, microphone, storage, and notification permissions."
                         android:textColor="#A0B2D1"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -245,7 +237,7 @@
                     app:tint="#00F0FF" />
             </LinearLayout>
 
-            <androidx.appcompat.widget.AppCompatButton
+            <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_permission"
                 android:layout_width="match_parent"
                 android:layout_height="60dp"
@@ -254,18 +246,18 @@
                 android:fontFamily="sans-serif-condensed"
                 android:letterSpacing="0.08"
                 android:stateListAnimator="@null"
-                android:text="BERIKAN IZIN"
+                android:text="GRANT PERMISSIONS"
                 android:textColor="#FFFFFF"
                 android:textSize="16sp"
                 android:textStyle="bold"
+                app:backgroundTint="@null"
                 app:icon="@drawable/ic_shield"
                 app:iconGravity="textStart"
+                app:iconPadding="8dp"
                 app:iconTint="#FFFFFF" />
         </LinearLayout>
 
-        <!-- =====================================================
-             CARD 2: PAIRING (QR + KODE MANUAL)
-             ===================================================== -->
+        <!-- ==================== CARD 2: PAIRING ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -297,7 +289,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-condensed"
-                        android:text="2. Hubungkan ke Orang Tua"
+                        android:text="2. Connect to Parent"
                         android:textColor="#FFFFFF"
                         android:textSize="18sp"
                         android:textStyle="bold" />
@@ -307,7 +299,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:fontFamily="sans-serif"
-                        android:text="Scan QR Code atau tempel link pairing dari Telegram."
+                        android:text="Scan the QR code or paste the pairing link from Telegram."
                         android:textColor="#A0B2D1"
                         android:textSize="12sp" />
                 </LinearLayout>
@@ -319,7 +311,6 @@
                     app:tint="#00F0FF" />
             </LinearLayout>
 
-            <!-- ============ OPSI 1: SCAN QR ============ -->
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btn_scan"
                 style="@style/Widget.Material3.Button.OutlinedButton"
@@ -340,7 +331,6 @@
                 app:strokeColor="#00F0FF"
                 app:strokeWidth="2dp" />
 
-            <!-- ============ DIVIDER "ATAU" ============ -->
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -361,7 +351,7 @@
                     android:layout_marginHorizontal="12dp"
                     android:fontFamily="sans-serif-condensed"
                     android:letterSpacing="0.15"
-                    android:text="ATAU"
+                    android:text="OR"
                     android:textColor="#A0B2D1"
                     android:textSize="12sp"
                     android:textStyle="bold" />
@@ -373,13 +363,12 @@
                     android:background="#1E3A8A" />
             </LinearLayout>
 
-            <!-- ============ OPSI 2: INPUT KODE MANUAL ============ -->
             <com.google.android.material.textfield.TextInputLayout
                 android:id="@+id/til_manual_code"
                 style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:hint="Tempel link atau kode pairing"
+                android:hint="Paste pairing link or code"
                 app:boxBackgroundColor="#0A1A2F"
                 app:boxCornerRadiusBottomEnd="30dp"
                 app:boxCornerRadiusBottomStart="30dp"
@@ -388,7 +377,7 @@
                 app:boxStrokeColor="#00F0FF"
                 app:boxStrokeWidth="1.5dp"
                 app:boxStrokeWidthFocused="2dp"
-                app:helperText="Bisa tempel link lengkap dari Telegram (token=...)"
+                app:helperText="You can paste the full link from Telegram (token=...)"
                 app:helperTextTextColor="#5E7099"
                 app:hintTextColor="#00F0FF">
 
@@ -415,7 +404,7 @@
                 android:layout_marginTop="12dp"
                 android:fontFamily="sans-serif-condensed"
                 android:letterSpacing="0.05"
-                android:text="Hubungkan dengan Kode"
+                android:text="Connect with Code"
                 android:textColor="#00F0FF"
                 android:textSize="16sp"
                 android:textStyle="bold"
@@ -428,9 +417,7 @@
                 app:strokeWidth="2dp" />
         </LinearLayout>
 
-        <!-- =====================================================
-             SECTION TITLE: MODE PEMANTAUAN
-             ===================================================== -->
+        <!-- ==================== SECTION: MONITORING MODE ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -448,15 +435,13 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:fontFamily="sans-serif-condensed"
-                android:text="Mode Pemantauan"
+                android:text="Monitoring Mode"
                 android:textColor="#FFFFFF"
                 android:textSize="22sp"
                 android:textStyle="bold|italic" />
         </LinearLayout>
 
-        <!-- =====================================================
-             CARD 3: MODE
-             ===================================================== -->
+        <!-- ==================== CARD 3: MODE ==================== -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
@@ -488,7 +473,7 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:fontFamily="sans-serif-condensed"
-                        android:text="Pilih Mode Pemantauan"
+                        android:text="Screen Sharing"
                         android:textColor="#FFFFFF"
                         android:textSize="18sp"
                         android:textStyle="bold" />
@@ -498,40 +483,21 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:fontFamily="sans-serif"
-                        android:text="Aktifkan pemantauan layar atau latar belakang."
+                        android:text="Starts automatically after pairing. Tap below to retry if needed."
                         android:textColor="#A0B2D1"
                         android:textSize="12sp" />
                 </LinearLayout>
             </LinearLayout>
 
+            <!-- Tombol ini hanya fallback kalau auto-trigger gagal/ditolak -->
             <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_start_background"
+                android:id="@+id/btn_start_share"
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
                 android:layout_marginTop="20dp"
                 android:enabled="false"
                 android:fontFamily="sans-serif-condensed"
-                android:text="Aktifkan Latar Belakang"
-                android:textColor="#FFFFFF"
-                android:textSize="15sp"
-                android:textStyle="bold"
-                app:backgroundTint="#0A1A2F"
-                app:cornerRadius="12dp"
-                app:icon="@drawable/ic_shield"
-                app:iconGravity="textStart"
-                app:iconPadding="8dp"
-                app:iconTint="#00FF88"
-                app:strokeColor="#00FF88"
-                app:strokeWidth="1.5dp" />
-
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btn_start_share"
-                android:layout_width="match_parent"
-                android:layout_height="56dp"
-                android:layout_marginTop="12dp"
-                android:enabled="false"
-                android:fontFamily="sans-serif-condensed"
-                android:text="Mulai Berbagi Layar"
+                android:text="Start Screen Sharing"
                 android:textColor="#FFFFFF"
                 android:textSize="15sp"
                 android:textStyle="bold"
@@ -542,6 +508,18 @@
                 app:iconPadding="8dp"
                 app:iconTint="#00F0FF"
                 app:strokeColor="#0066FF"
+                app:strokeWidth="1.5dp" />
+
+            <!-- Tombol lama disembunyikan (flow baru auto-start) -->
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btn_start_background"
+                android:layout_width="match_parent"
+                android:layout_height="56dp"
+                android:layout_marginTop="12dp"
+                android:visibility="gone"
+                app:backgroundTint="#0A1A2F"
+                app:cornerRadius="12dp"
+                app:strokeColor="#00FF88"
                 app:strokeWidth="1.5dp" />
         </LinearLayout>
 
