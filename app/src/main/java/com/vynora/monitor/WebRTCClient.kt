@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaRecorder
 import android.media.projection.MediaProjection
 import android.os.Handler
 import android.os.Looper
@@ -120,16 +121,33 @@ class WebRTCClient(
                 )
                 eglBase = EglBase.create()
 
+                // ==========================================
+                // AUDIO DEVICE MODULE — CLEAN AUDIO CONFIG
+                // ==========================================
+                // VOICE_COMMUNICATION: pakai DSP HP (echo cancel + noise suppress).
+                // 48000 Hz: HD voice, WebRTC optimal.
+                // Low latency: kurangi delay.
+                // Hardware AEC/NS: fallback otomatis ke software jika tidak ada.
                 val adm = try {
                     JavaAudioDeviceModule.builder(context)
+                        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                        .setSampleRate(48000)
+                        .setAudioBuffers(256, 4)
                         .setUseHardwareAcousticEchoCanceler(true)
                         .setUseHardwareNoiseSuppressor(true)
+                        .setUseLowLatency(true)
                         .createAudioDeviceModule()
                 } catch (e: Exception) {
-                    Log.e(TAG, "AudioDeviceModule setup failed — continuing without audio", e)
-                    null
+                    Log.e(TAG, "AudioDeviceModule setup failed — retry with defaults", e)
+                    try {
+                        JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
+                    } catch (e2: Exception) {
+                        Log.e(TAG, "AudioDeviceModule fallback failed", e2)
+                        null
+                    }
                 }
                 audioDeviceModule = adm
+                Log.d(TAG, "ADM created: ${if (adm != null) "YES" else "NO"}")
 
                 val factoryBuilder = PeerConnectionFactory.builder()
                     .setVideoEncoderFactory(
@@ -582,10 +600,18 @@ class WebRTCClient(
             }
 
             try {
+                // ==========================================
+                // AUDIO CONSTRAINTS — MAX CLEAN AUDIO
+                // ==========================================
+                // Semua constraint ini aktifkan processing internal WebRTC
+                // + cooperative dengan hardware DSP.
                 val audioConstraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation2", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl2", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression2", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
@@ -613,18 +639,37 @@ class WebRTCClient(
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
+
+                // ==========================================
+                // SDP MANIPULATION — BOOST OPUS FOR CLEAN VOICE
+                // ==========================================
+                // Tambahkan parameter Opus di SDP untuk:
+                // - stereo=0 (mono, hemat bitrate untuk voice)
+                // - sprop-stereo=0
+                // - maxaveragebitrate=32000 (voice quality)
+                // - useinbandfec=1 (error correction untuk jaringan jelek)
+                // - usedtx=0 (jangan matikan frame saat silence — hindari "cut off")
+                val modifiedSdp = try {
+                    enhanceOpusInSdp(sdp.description)
+                } catch (e: Exception) {
+                    Log.e(TAG, "SDP enhance failed — using original", e)
+                    sdp.description
+                }
+
+                val enhancedSdp = SessionDescription(sdp.type, modifiedSdp)
+
                 peerConnection?.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
                         applyBitrate()
-                        val hasAudio = sdp.description.contains("m=audio")
-                        val hasVideo = sdp.description.contains("m=video")
+                        val hasAudio = enhancedSdp.description.contains("m=audio")
+                        val hasVideo = enhancedSdp.description.contains("m=video")
                         Log.d(TAG, "LOCAL SDP audio=$hasAudio video=$hasVideo")
-                        sendSdpOffer(sdp.description)
+                        sendSdpOffer(enhancedSdp.description)
                     }
                     override fun onCreateFailure(p0: String?) {}
                     override fun onSetFailure(e: String?) {}
-                }, sdp)
+                }, enhancedSdp)
             }
             override fun onCreateFailure(e: String?) {
                 Log.e(TAG, "createOffer failed: $e")
@@ -634,17 +679,75 @@ class WebRTCClient(
         }, constraints)
     }
 
+    /**
+     * Enhance Opus fmtp line in SDP untuk voice quality maksimal.
+     * Contoh input:  a=fmtp:111 minptime=10;useinbandfec=1
+     * Contoh output: a=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=32000;stereo=0;sprop-stereo=0;usedtx=0
+     */
+    private fun enhanceOpusInSdp(sdp: String): String {
+        val lines = sdp.split("\r\n").toMutableList()
+        val result = mutableListOf<String>()
+        var opusPayload = ""
+
+        // Cari payload type untuk Opus
+        for (line in lines) {
+            if (line.startsWith("a=rtpmap:") && line.contains("opus/", ignoreCase = true)) {
+                // a=rtpmap:111 opus/48000/2
+                val parts = line.substringAfter("a=rtpmap:").split(" ")
+                if (parts.isNotEmpty()) {
+                    opusPayload = parts[0]
+                    Log.d(TAG, "Found Opus payload type: $opusPayload")
+                }
+                break
+            }
+        }
+
+        if (opusPayload.isEmpty()) {
+            Log.w(TAG, "Opus payload type not found in SDP")
+            return sdp
+        }
+
+        val fmtpPrefix = "a=fmtp:$opusPayload "
+        val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=32000;stereo=0;sprop-stereo=0;usedtx=0;maxplaybackrate=48000;sprop-maxcapturerate=48000"
+
+        for (line in lines) {
+            if (line.startsWith(fmtpPrefix)) {
+                result.add(newFmtp)
+                Log.d(TAG, "Replaced Opus fmtp: $newFmtp")
+            } else {
+                result.add(line)
+            }
+        }
+
+        return result.joinToString("\r\n")
+    }
+
     private fun applyBitrate() {
         try {
-            val params = videoSender?.parameters ?: return
-            if (params.encodings.isNullOrEmpty()) return
-            params.encodings.forEach { enc ->
-                enc.maxBitrateBps = if (currentMode == ShareMode.SCREEN) 4_000_000 else 2_500_000
-                enc.maxFramerate = 30
+            // Video bitrate
+            val params = videoSender?.parameters
+            if (params != null && !params.encodings.isNullOrEmpty()) {
+                params.encodings.forEach { enc ->
+                    enc.maxBitrateBps = if (currentMode == ShareMode.SCREEN) 4_000_000 else 2_500_000
+                    enc.maxFramerate = 30
+                }
+                params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
+                videoSender?.setParameters(params)
             }
-            params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-            videoSender?.setParameters(params)
-        } catch (_: Exception) {}
+
+            // Audio bitrate — 32kbps untuk voice clean
+            val ap = audioSender?.parameters
+            if (ap != null && !ap.encodings.isNullOrEmpty()) {
+                ap.encodings.forEach { enc ->
+                    enc.maxBitrateBps = 32_000
+                    enc.minBitrateBps = 16_000
+                }
+                audioSender?.setParameters(ap)
+                Log.d(TAG, "Audio bitrate set: 32kbps")
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "applyBitrate error", e)
+        }
     }
 
     private fun startResetPolling() {
