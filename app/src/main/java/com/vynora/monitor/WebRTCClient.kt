@@ -17,6 +17,8 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONObject
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
 import org.webrtc.Camera2Capturer
 import org.webrtc.Camera2Enumerator
 import org.webrtc.DataChannel
@@ -24,6 +26,7 @@ import org.webrtc.DefaultVideoDecoderFactory
 import org.webrtc.DefaultVideoEncoderFactory
 import org.webrtc.EglBase
 import org.webrtc.IceCandidate
+import org.webrtc.JavaAudioDeviceModule
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
 import org.webrtc.PeerConnection
@@ -73,15 +76,16 @@ class WebRTCClient(
 
     private val executor = Executors.newSingleThreadScheduledExecutor()
     private var peerConnectionFactory: PeerConnectionFactory? = null
+    private var audioDeviceModule: JavaAudioDeviceModule? = null
 
-    // ===== State capturer LAYAR =====
+    // ===== Capturer LAYAR =====
     private var screenCapturer: VideoCapturer? = null
     private var screenVideoSource: VideoSource? = null
     private var screenSurfaceTextureHelper: SurfaceTextureHelper? = null
     @Volatile private var isScreenCapturerRunning = false
     @Volatile private var screenCapturerGeneration = 0
 
-    // ===== State capturer KAMERA =====
+    // ===== Capturer KAMERA =====
     private var cameraCapturer: VideoCapturer? = null
     private var cameraVideoSource: VideoSource? = null
     private var cameraSurfaceTextureHelper: SurfaceTextureHelper? = null
@@ -90,6 +94,12 @@ class WebRTCClient(
     private var videoCapturer: VideoCapturer? = null
     private var videoSource: VideoSource? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
+
+    // ===== AUDIO =====
+    private var audioSource: AudioSource? = null
+    private var audioTrack: AudioTrack? = null
+    private var audioSender: RtpSender? = null
+    @Volatile private var audioEnabled: Boolean = true
 
     private var eglBase: EglBase? = null
     private var peerConnection: PeerConnection? = null
@@ -104,6 +114,10 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).post(block)
     }
 
+    // ==========================================
+    // LIFECYCLE
+    // ==========================================
+
     fun startStreaming(intent: Intent) {
         this.screenCaptureIntent = intent
         postMain {
@@ -113,14 +127,30 @@ class WebRTCClient(
                         .createInitializationOptions()
                 )
                 eglBase = EglBase.create()
-                peerConnectionFactory = PeerConnectionFactory.builder()
+
+                // ===== Audio Device Module (mic + AEC/NS) =====
+                val adm = try {
+                    JavaAudioDeviceModule.builder(context)
+                        .setUseHardwareAcousticEchoCanceler(true)
+                        .setUseHardwareNoiseSuppressor(true)
+                        .createAudioDeviceModule()
+                } catch (e: Exception) {
+                    Log.e(TAG, "AudioDeviceModule setup failed — continuing without audio", e)
+                    null
+                }
+                audioDeviceModule = adm
+
+                val factoryBuilder = PeerConnectionFactory.builder()
                     .setVideoEncoderFactory(
                         DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
                     )
                     .setVideoDecoderFactory(
                         DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
                     )
-                    .createPeerConnectionFactory()
+                if (adm != null) {
+                    factoryBuilder.setAudioDeviceModule(adm)
+                }
+                peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
                 startCapturerForMode(ShareMode.SCREEN)
                 createNewConnection(withDelay = false)
@@ -152,14 +182,40 @@ class WebRTCClient(
         }
     }
 
+    // ==========================================
+    // AUDIO PUBLIC API
+    // ==========================================
+
+    /** Enable/disable the microphone track from remote control. */
+    fun setAudioEnabled(enabled: Boolean) {
+        audioEnabled = enabled
+        postMain {
+            try {
+                audioTrack?.setEnabled(enabled)
+                Log.d(TAG, "Audio ${if (enabled) "enabled" else "muted"}")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to toggle audio", e)
+            }
+        }
+    }
+
+    fun isAudioEnabled(): Boolean = audioEnabled
+
     fun close() {
         postMain {
             disposeAllCapturers()
             try { peerConnection?.close() } catch (_: Exception) {}
             peerConnection = null
             videoSender = null
+            audioSender = null
+            try { audioTrack?.dispose() } catch (_: Exception) {}
+            audioTrack = null
+            try { audioSource?.dispose() } catch (_: Exception) {}
+            audioSource = null
             try { peerConnectionFactory?.dispose() } catch (_: Exception) {}
             peerConnectionFactory = null
+            try { audioDeviceModule?.release() } catch (_: Exception) {}
+            audioDeviceModule = null
             try { eglBase?.release() } catch (_: Exception) {}
             eglBase = null
         }
@@ -174,7 +230,9 @@ class WebRTCClient(
         try { commandClient.connectionPool.evictAll() } catch (_: Exception) {}
     }
 
-    // ============ MANAJEMEN CAPTURER ============
+    // ==========================================
+    // CAPTURER MANAGEMENT
+    // ==========================================
 
     private fun disposeScreenCapturer() {
         screenCapturerGeneration++
@@ -233,11 +291,11 @@ class WebRTCClient(
                 context, Manifest.permission.CAMERA
             ) != PackageManager.PERMISSION_GRANTED
         ) {
-            throw IllegalStateException("Izin kamera belum diberikan")
+            throw IllegalStateException("Camera permission not granted")
         }
 
-        val factory = peerConnectionFactory ?: throw IllegalStateException("PeerConnectionFactory belum siap")
-        val egl = eglBase ?: throw IllegalStateException("EglBase belum siap")
+        val factory = peerConnectionFactory ?: throw IllegalStateException("PeerConnectionFactory not ready")
+        val egl = eglBase ?: throw IllegalStateException("EglBase not ready")
 
         val newHelper = SurfaceTextureHelper.create(
             if (mode == ShareMode.SCREEN) "VynoraScreenCaptureThread" else "VynoraCameraCaptureThread",
@@ -250,28 +308,26 @@ class WebRTCClient(
             newCapturer = when (mode) {
                 ShareMode.SCREEN -> {
                     val intent = screenCaptureIntent
-                        ?: throw IllegalStateException("Intent screen null")
+                        ?: throw IllegalStateException("Screen intent null")
                     val myGeneration = ++screenCapturerGeneration
                     ScreenCapturerAndroid(intent, object : MediaProjection.Callback() {
                         override fun onStop() {
                             if (myGeneration != screenCapturerGeneration) return
-                            Log.d(TAG, "MediaProjection dihentikan secara eksternal")
-                            postMain {
-                                disposeScreenCapturer()
-                            }
+                            Log.d(TAG, "MediaProjection stopped externally")
+                            postMain { disposeScreenCapturer() }
                         }
                     })
                 }
                 ShareMode.CAMERA_FRONT -> {
                     val enum = Camera2Enumerator(context)
                     val name = enum.deviceNames.firstOrNull { enum.isFrontFacing(it) }
-                        ?: throw IllegalStateException("Tidak ada kamera depan")
+                        ?: throw IllegalStateException("No front camera")
                     Camera2Capturer(context, name, null)
                 }
                 ShareMode.CAMERA_BACK -> {
                     val enum = Camera2Enumerator(context)
                     val name = enum.deviceNames.firstOrNull { enum.isBackFacing(it) }
-                        ?: throw IllegalStateException("Tidak ada kamera belakang")
+                        ?: throw IllegalStateException("No back camera")
                     Camera2Capturer(context, name, null)
                 }
             }
@@ -335,7 +391,7 @@ class WebRTCClient(
                 capturer.startCapture(w, h, 30)
                 isScreenCapturerRunning = true
             } catch (e: Exception) {
-                Log.e(TAG, "Gagal restart screen capture", e)
+                Log.e(TAG, "Failed to restart screen capture", e)
                 disposeScreenCapturer()
                 return false
             }
@@ -361,7 +417,6 @@ class WebRTCClient(
                     createNewConnection(withDelay = false)
                     updateDeviceSource(mode)
                     isSwitching = false
-
                 } else {
                     disposeCameraCapturer()
 
@@ -376,7 +431,7 @@ class WebRTCClient(
                     isSwitching = false
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Gagal switch ke ${mode.wireName}, fallback ke layar", e)
+                Log.e(TAG, "Failed to switch to ${mode.wireName}, fallback to screen", e)
                 try {
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
@@ -384,14 +439,16 @@ class WebRTCClient(
                         updateDeviceSource(ShareMode.SCREEN)
                     }
                 } catch (e2: Exception) {
-                    Log.e(TAG, "Fallback gagal", e2)
+                    Log.e(TAG, "Fallback failed", e2)
                 }
                 isSwitching = false
             }
         }
     }
 
-    // ============ POLLING ============
+    // ==========================================
+    // POLLING
+    // ==========================================
 
     private fun startCommandPolling() {
         if (executor.isShutdown) return
@@ -416,19 +473,25 @@ class WebRTCClient(
                                         val cmdStr = JSONObject(body).optString("command", "")
                                         if (cmdStr.isNotEmpty() && cmdStr != "null") {
                                             hasData = true
-                                            if (cmdStr == "screen") {
-                                                if (screenCapturer == null) {
-                                                    val intent = Intent(
-                                                        context,
-                                                        ScreenPermissionActivity::class.java
-                                                    ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                    context.startActivity(intent)
-                                                } else {
-                                                    switchSource(ShareMode.SCREEN)
+                                            when (cmdStr) {
+                                                "screen" -> {
+                                                    if (screenCapturer == null) {
+                                                        val intent = Intent(
+                                                            context,
+                                                            ScreenPermissionActivity::class.java
+                                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        context.startActivity(intent)
+                                                    } else {
+                                                        switchSource(ShareMode.SCREEN)
+                                                    }
                                                 }
-                                            } else {
-                                                val mode = ShareMode.fromWire(cmdStr)
-                                                if (mode != null) switchSource(mode)
+                                                // ===== AUDIO CONTROL =====
+                                                "mute_audio" -> setAudioEnabled(false)
+                                                "unmute_audio" -> setAudioEnabled(true)
+                                                else -> {
+                                                    val mode = ShareMode.fromWire(cmdStr)
+                                                    if (mode != null) switchSource(mode)
+                                                }
                                             }
                                         }
                                     } catch (_: Exception) {}
@@ -446,9 +509,13 @@ class WebRTCClient(
     private fun scheduleCommandPolling(delaySeconds: Long) {
         try {
             if (!executor.isShutdown) {
-                executor.schedule(object : Runnable {
-                    override fun run() { startCommandPolling() }
-                }, delaySeconds, TimeUnit.SECONDS)
+                executor.schedule(
+                    object : Runnable {
+                        override fun run() { startCommandPolling() }
+                    },
+                    delaySeconds,
+                    TimeUnit.SECONDS
+                )
             }
         } catch (_: RejectedExecutionException) {}
     }
@@ -467,7 +534,9 @@ class WebRTCClient(
         })
     }
 
-    // ============ PEER CONNECTION ============
+    // ==========================================
+    // PEER CONNECTION
+    // ==========================================
 
     private fun createNewConnection(withDelay: Boolean = false) {
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
@@ -475,6 +544,7 @@ class WebRTCClient(
         try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
         iceExecutor = null
         videoSender = null
+        audioSender = null
 
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
@@ -530,12 +600,29 @@ class WebRTCClient(
             }
 
             peerConnection = factory.createPeerConnection(rtcConfig, observer)
+
+            // ===== VIDEO TRACK =====
             val vs = videoSource
             if (vs != null) {
                 factory.createVideoTrack("video0", vs)?.let { track ->
                     videoSender = peerConnection?.addTrack(track, listOf("stream0"))
                 }
             }
+
+            // ===== AUDIO TRACK =====
+            try {
+                val audioConstraints = MediaConstraints()
+                val newAudioSource = factory.createAudioSource(audioConstraints)
+                val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
+                audioSource = newAudioSource
+                audioTrack = newAudioTrack
+                audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
+                newAudioTrack.setEnabled(audioEnabled)
+                Log.d(TAG, "Audio track added to peer connection")
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to setup audio track", e)
+            }
+
             createOffer()
         }, delayMs)
     }
@@ -543,6 +630,7 @@ class WebRTCClient(
     private fun createOffer() {
         val constraints = MediaConstraints().apply {
             mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
         }
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -602,7 +690,9 @@ class WebRTCClient(
         } catch (_: RejectedExecutionException) {}
     }
 
-    // ============ SIGNALING ============
+    // ==========================================
+    // SIGNALING
+    // ==========================================
 
     private fun sendSdpOffer(sdp: String) {
         val json = JSONObject().apply {
