@@ -63,32 +63,30 @@ class ScreenShareService : Service() {
                 intent?.getParcelableExtra("DATA")
             }
 
-            // ==========================================
-            // FGS TYPE HANDLING — CRITICAL FIX
-            // ==========================================
-            // Android 14+: FGS type tidak bisa diubah saat service berjalan.
-            // Saat service di-restart oleh sistem (null intent), kita harus
-            // pakai type yang SAMA dengan sebelumnya.
-            //
-            // Strategi:
-            //  - Pertama kali dengan screenIntent → MEDIA_PROJECTION (+ CAMERA)
-            //  - Restart / background-only → pakai type dari prefs (fallback DATA_SYNC)
-            // ==========================================
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (screenIntent != null) {
                     var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    if (ContextCompat.checkSelfPermission(
-                            this, Manifest.permission.CAMERA
-                        ) == PackageManager.PERMISSION_GRANTED
-                    ) {
+                    if (hasCameraPerm) {
                         t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    }
+                    if (hasMicPerm) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     }
                     t
                 } else {
-                    // Restart atau background-only — pakai type yang tersimpan
-                    p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    val saved = p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    if (hasMicPerm) saved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else saved
                 }
             } else 0
+
+            Log.d(TAG, "Starting FGS with type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
 
             var fgsStarted = false
             try {
@@ -103,7 +101,6 @@ class ScreenShareService : Service() {
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
-                // Fallback: tanpa explicit type (pakai union dari manifest)
                 try {
                     startForeground(NOTIFICATION_ID, notification)
                     fgsStarted = true
@@ -124,7 +121,6 @@ class ScreenShareService : Service() {
                 return START_NOT_STICKY
             }
 
-            // Tandai service running untuk MainActivity
             p.edit().putBoolean("service_running", true).apply()
 
             if (!heartbeatStarted) {
@@ -144,10 +140,6 @@ class ScreenShareService : Service() {
 
         return START_STICKY
     }
-
-    // ==========================================
-    // COMMAND POLLING (Remote Tools)
-    // ==========================================
 
     private fun startCommandPolling() {
         if (commandExecutor.isShutdown) return
@@ -224,10 +216,6 @@ class ScreenShareService : Service() {
         } catch (_: RejectedExecutionException) {}
     }
 
-    // ==========================================
-    // NOTIFICATION
-    // ==========================================
-
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Vynora Active")
@@ -237,10 +225,6 @@ class ScreenShareService : Service() {
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
-
-    // ==========================================
-    // HEARTBEAT
-    // ==========================================
 
     private fun startHeartbeat() {
         if (heartbeatStarted) return
@@ -294,15 +278,10 @@ class ScreenShareService : Service() {
         }
     }
 
-    // ==========================================
-    // CLEANUP
-    // ==========================================
-
     override fun onDestroy() {
         updateStatus("offline")
         heartbeatStarted = false
 
-        // Reset flags — service sudah mati
         try {
             prefs().edit()
                 .putBoolean("service_running", false)
