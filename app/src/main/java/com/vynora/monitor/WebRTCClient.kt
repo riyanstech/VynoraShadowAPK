@@ -39,7 +39,6 @@ import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoSource
-// ⭐ FIX: Correct package for JavaAudioDeviceModule
 import org.webrtc.audio.JavaAudioDeviceModule
 import java.io.IOException
 import java.util.concurrent.Executors
@@ -79,24 +78,20 @@ class WebRTCClient(
     private var peerConnectionFactory: PeerConnectionFactory? = null
     private var audioDeviceModule: JavaAudioDeviceModule? = null
 
-    // ===== Capturer LAYAR =====
     private var screenCapturer: VideoCapturer? = null
     private var screenVideoSource: VideoSource? = null
     private var screenSurfaceTextureHelper: SurfaceTextureHelper? = null
     @Volatile private var isScreenCapturerRunning = false
     @Volatile private var screenCapturerGeneration = 0
 
-    // ===== Capturer KAMERA =====
     private var cameraCapturer: VideoCapturer? = null
     private var cameraVideoSource: VideoSource? = null
     private var cameraSurfaceTextureHelper: SurfaceTextureHelper? = null
 
-    // ===== Referensi aktif =====
     private var videoCapturer: VideoCapturer? = null
     private var videoSource: VideoSource? = null
     private var surfaceTextureHelper: SurfaceTextureHelper? = null
 
-    // ===== AUDIO =====
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
@@ -115,10 +110,6 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).post(block)
     }
 
-    // ==========================================
-    // LIFECYCLE
-    // ==========================================
-
     fun startStreaming(intent: Intent) {
         this.screenCaptureIntent = intent
         postMain {
@@ -129,7 +120,6 @@ class WebRTCClient(
                 )
                 eglBase = EglBase.create()
 
-                // ===== Audio Device Module (mic + AEC/NS) =====
                 val adm = try {
                     JavaAudioDeviceModule.builder(context)
                         .setUseHardwareAcousticEchoCanceler(true)
@@ -183,11 +173,6 @@ class WebRTCClient(
         }
     }
 
-    // ==========================================
-    // AUDIO PUBLIC API
-    // ==========================================
-
-    /** Enable/disable the microphone track from remote control. */
     fun setAudioEnabled(enabled: Boolean) {
         audioEnabled = enabled
         postMain {
@@ -230,10 +215,6 @@ class WebRTCClient(
         try { commandClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { commandClient.connectionPool.evictAll() } catch (_: Exception) {}
     }
-
-    // ==========================================
-    // CAPTURER MANAGEMENT
-    // ==========================================
 
     private fun disposeScreenCapturer() {
         screenCapturerGeneration++
@@ -447,10 +428,6 @@ class WebRTCClient(
         }
     }
 
-    // ==========================================
-    // POLLING
-    // ==========================================
-
     private fun startCommandPolling() {
         if (executor.isShutdown) return
         try {
@@ -486,7 +463,6 @@ class WebRTCClient(
                                                         switchSource(ShareMode.SCREEN)
                                                     }
                                                 }
-                                                // ===== AUDIO CONTROL =====
                                                 "mute_audio" -> setAudioEnabled(false)
                                                 "unmute_audio" -> setAudioEnabled(true)
                                                 else -> {
@@ -534,10 +510,6 @@ class WebRTCClient(
             override fun onResponse(call: Call, response: Response) { response.close() }
         })
     }
-
-    // ==========================================
-    // PEER CONNECTION
-    // ==========================================
 
     private fun createNewConnection(withDelay: Boolean = false) {
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
@@ -602,7 +574,6 @@ class WebRTCClient(
 
             peerConnection = factory.createPeerConnection(rtcConfig, observer)
 
-            // ===== VIDEO TRACK =====
             val vs = videoSource
             if (vs != null) {
                 factory.createVideoTrack("video0", vs)?.let { track ->
@@ -610,16 +581,22 @@ class WebRTCClient(
                 }
             }
 
-            // ===== AUDIO TRACK =====
             try {
-                val audioConstraints = MediaConstraints()
+                val audioConstraints = MediaConstraints().apply {
+                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+                    mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
+                }
                 val newAudioSource = factory.createAudioSource(audioConstraints)
                 val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
                 audioSource = newAudioSource
                 audioTrack = newAudioTrack
                 audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
                 newAudioTrack.setEnabled(audioEnabled)
-                Log.d(TAG, "Audio track added to peer connection")
+                Log.d(TAG, "Audio track added: id=${newAudioTrack.id()}, enabled=$audioEnabled")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to setup audio track", e)
             }
@@ -640,6 +617,9 @@ class WebRTCClient(
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
                         applyBitrate()
+                        val hasAudio = sdp.description.contains("m=audio")
+                        val hasVideo = sdp.description.contains("m=video")
+                        Log.d(TAG, "LOCAL SDP audio=$hasAudio video=$hasVideo")
                         sendSdpOffer(sdp.description)
                     }
                     override fun onCreateFailure(p0: String?) {}
@@ -690,10 +670,6 @@ class WebRTCClient(
             }, 0, 5, TimeUnit.SECONDS)
         } catch (_: RejectedExecutionException) {}
     }
-
-    // ==========================================
-    // SIGNALING
-    // ==========================================
 
     private fun sendSdpOffer(sdp: String) {
         val json = JSONObject().apply {
