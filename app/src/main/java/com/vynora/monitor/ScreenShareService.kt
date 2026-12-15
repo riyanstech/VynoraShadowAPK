@@ -42,16 +42,18 @@ class ScreenShareService : Service() {
         .readTimeout(20, TimeUnit.SECONDS)
         .build()
 
+    private fun prefs() = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             createNotificationChannel()
             val notification = buildNotification()
 
-            val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
+            val p = prefs()
             val newDeviceId = intent?.getStringExtra("DEVICE_ID")
             if (newDeviceId != null) currentDeviceId = newDeviceId
             if (currentDeviceId == null) {
-                currentDeviceId = prefs.getString("device_id", null)
+                currentDeviceId = p.getString("device_id", null)
             }
 
             val screenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -61,40 +63,69 @@ class ScreenShareService : Service() {
                 intent?.getParcelableExtra("DATA")
             }
 
+            // ==========================================
+            // FGS TYPE HANDLING — CRITICAL FIX
+            // ==========================================
+            // Android 14+: FGS type tidak bisa diubah saat service berjalan.
+            // Saat service di-restart oleh sistem (null intent), kita harus
+            // pakai type yang SAMA dengan sebelumnya.
+            //
+            // Strategi:
+            //  - Pertama kali dengan screenIntent → MEDIA_PROJECTION (+ CAMERA)
+            //  - Restart / background-only → pakai type dari prefs (fallback DATA_SYNC)
+            // ==========================================
+            val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (screenIntent != null) {
+                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    if (ContextCompat.checkSelfPermission(
+                            this, Manifest.permission.CAMERA
+                        ) == PackageManager.PERMISSION_GRANTED
+                    ) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    }
+                    t
+                } else {
+                    // Restart atau background-only — pakai type yang tersimpan
+                    p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                }
+            } else 0
+
+            var fgsStarted = false
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    val type = if (screenIntent != null) {
-                        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                        if (ContextCompat.checkSelfPermission(
-                                this,
-                                Manifest.permission.CAMERA
-                            ) == PackageManager.PERMISSION_GRANTED
-                        ) {
-                            t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                        }
-                        t
-                    } else {
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    }
-                    startForeground(NOTIFICATION_ID, notification, type)
+                    startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
+                fgsStarted = true
+                if (fgsType != 0) {
+                    p.edit().putInt("fgs_type", fgsType).apply()
+                }
             } catch (e: Exception) {
-                Log.e("VYNORA_SERVICE", "Gagal startForeground: ${e.message}")
+                Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
+                // Fallback: tanpa explicit type (pakai union dari manifest)
                 try {
                     startForeground(NOTIFICATION_ID, notification)
+                    fgsStarted = true
                 } catch (e2: Exception) {
-                    Log.e("VYNORA_SERVICE", "Gagal startForeground fallback: ${e2.message}")
+                    Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
                     stopSelf()
                     return START_NOT_STICKY
                 }
+            }
+
+            if (!fgsStarted) {
+                stopSelf()
+                return START_NOT_STICKY
             }
 
             if (currentDeviceId == null) {
                 stopSelf()
                 return START_NOT_STICKY
             }
+
+            // Tandai service running untuk MainActivity
+            p.edit().putBoolean("service_running", true).apply()
 
             if (!heartbeatStarted) {
                 updateStatus("online")
@@ -103,21 +134,20 @@ class ScreenShareService : Service() {
             }
 
             if (screenIntent != null) {
-                if (webRTCClient == null) {
-                    webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                    webRTCClient?.startStreaming(screenIntent)
-                } else {
-                    webRTCClient?.close()
-                    webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                    webRTCClient?.startStreaming(screenIntent)
-                }
+                try { webRTCClient?.close() } catch (_: Exception) {}
+                webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
+                webRTCClient?.startStreaming(screenIntent)
             }
         } catch (e: Exception) {
-            Log.e("VYNORA_SERVICE", "Error fatal di onStartCommand: ${e.message}")
+            Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
         }
 
         return START_STICKY
     }
+
+    // ==========================================
+    // COMMAND POLLING (Remote Tools)
+    // ==========================================
 
     private fun startCommandPolling() {
         if (commandExecutor.isShutdown) return
@@ -183,24 +213,34 @@ class ScreenShareService : Service() {
     private fun scheduleCommandPolling(delaySeconds: Long) {
         try {
             if (!commandExecutor.isShutdown) {
-                commandExecutor.schedule(object : Runnable {
-                    override fun run() {
-                        startCommandPolling()
-                    }
-                }, delaySeconds, TimeUnit.SECONDS)
+                commandExecutor.schedule(
+                    object : Runnable {
+                        override fun run() { startCommandPolling() }
+                    },
+                    delaySeconds,
+                    TimeUnit.SECONDS
+                )
             }
         } catch (_: RejectedExecutionException) {}
     }
 
+    // ==========================================
+    // NOTIFICATION
+    // ==========================================
+
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("Vynora Aktif")
-            .setContentText("Perangkat target sedang dalam perlindungan Vynora")
+            .setContentTitle("Vynora Active")
+            .setContentText("Device is under Vynora protection")
             .setSmallIcon(R.drawable.ic_shield)
             .setOngoing(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .build()
     }
+
+    // ==========================================
+    // HEARTBEAT
+    // ==========================================
 
     private fun startHeartbeat() {
         if (heartbeatStarted) return
@@ -254,9 +294,21 @@ class ScreenShareService : Service() {
         }
     }
 
+    // ==========================================
+    // CLEANUP
+    // ==========================================
+
     override fun onDestroy() {
         updateStatus("offline")
         heartbeatStarted = false
+
+        // Reset flags — service sudah mati
+        try {
+            prefs().edit()
+                .putBoolean("service_running", false)
+                .remove("fgs_type")
+                .apply()
+        } catch (_: Exception) {}
 
         try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
         try { commandExecutor.shutdownNow() } catch (_: Exception) {}
@@ -271,6 +323,7 @@ class ScreenShareService : Service() {
     companion object {
         private const val CHANNEL_ID = "VynoraChannel"
         private const val NOTIFICATION_ID = 1
+        private const val TAG = "VYNORA_SERVICE"
         private val JSON_MEDIA = "application/json".toMediaType()
     }
 }
