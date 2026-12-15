@@ -85,7 +85,16 @@ class MainActivity : AppCompatActivity() {
 
             if (pendingScreenCaptureAfterPermission && deviceId != null) {
                 pendingScreenCaptureAfterPermission = false
-                launchScreenCapture()
+                if (hasCameraPermission() && hasMicPermission()) {
+                    launchScreenCapture()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Camera and microphone permissions are required for audio/video streaming",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    updateUIState("paired")
+                }
             }
         }
 
@@ -164,7 +173,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Please pair the device first", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
-            if (!hasCameraPermission()) {
+            if (!hasCameraPermission() || !hasMicPermission()) {
                 pendingScreenCaptureAfterPermission = true
                 requestAllPermissions()
                 return@setOnClickListener
@@ -176,7 +185,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         if (!hasAutoTriggeredThisSession && deviceId != null && !isServiceRunning()) {
-            if (hasCameraPermission()) {
+            if (hasCameraPermission() && hasMicPermission()) {
                 launchScreenCapture()
             }
         }
@@ -200,6 +209,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
 
     private fun checkHiddenPermissions() {
@@ -245,7 +258,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ⭐ FIX: Set flag di dalam launchScreenCapture agar cancel tidak trigger loop
     private fun launchScreenCapture() {
         hasAutoTriggeredThisSession = true
         try {
@@ -420,7 +432,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun autoStartScreenShareAfterPairing() {
-        if (hasCameraPermission()) {
+        if (hasCameraPermission() && hasMicPermission()) {
             launchScreenCapture()
         } else {
             pendingScreenCaptureAfterPermission = true
