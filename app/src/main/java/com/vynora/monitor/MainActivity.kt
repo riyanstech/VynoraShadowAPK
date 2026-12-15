@@ -52,21 +52,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etManualCode: EditText
     private lateinit var btnManualConnect: MaterialButton
 
-    // ==== FLOW CONTROL ====
-    /** True setelah pairing sukses dan menunggu hasil permission request. */
     private var pendingScreenCaptureAfterPermission = false
-
-    /** Mencegah auto-trigger berulang dalam satu sesi Activity. */
     private var hasAutoTriggeredThisSession = false
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
-
-    // ==========================================
-    // LAUNCHERS
-    // ==========================================
 
     private val barcodeLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents
@@ -91,7 +83,6 @@ class MainActivity : AppCompatActivity() {
             }
             checkHiddenPermissions()
 
-            // Auto-trigger setelah permission granted
             if (pendingScreenCaptureAfterPermission && deviceId != null) {
                 pendingScreenCaptureAfterPermission = false
                 launchScreenCapture()
@@ -122,10 +113,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-    // ==========================================
-    // LIFECYCLE
-    // ==========================================
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -143,7 +130,6 @@ class MainActivity : AppCompatActivity() {
         val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
         deviceId = prefs.getString("device_id", null)
 
-        // Sembunyikan tombol "Aktifkan Latar Belakang" (tidak dipakai lagi)
         findViewById<MaterialButton>(R.id.btn_start_background)?.visibility = View.GONE
 
         updateUIState(if (deviceId != null) "paired" else "unpaired")
@@ -189,18 +175,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Auto-trigger saat app dibuka kembali setelah pairing dan service belum jalan
         if (!hasAutoTriggeredThisSession && deviceId != null && !isServiceRunning()) {
             if (hasCameraPermission()) {
-                hasAutoTriggeredThisSession = true
                 launchScreenCapture()
             }
         }
     }
-
-    // ==========================================
-    // PERMISSIONS
-    // ==========================================
 
     private fun requestAllPermissions() {
         val perms = mutableListOf(
@@ -250,22 +230,11 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==========================================
-    // SERVICE STATE
-    // ==========================================
-
-    /**
-     * Cek apakah ScreenShareService sedang berjalan.
-     * Pakai prefs flag (dipersistensikan oleh service) — lebih reliable daripada
-     * ActivityManager.getRunningServices() yang deprecated di API 26+.
-     */
     @Suppress("DEPRECATION")
     private fun isServiceRunning(): Boolean {
         val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
         val flag = prefs.getBoolean("service_running", false)
         if (!flag) return false
-
-        // Verifikasi dengan ActivityManager (defense in depth)
         return try {
             val manager = getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             manager.getRunningServices(Int.MAX_VALUE).any {
@@ -276,11 +245,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==========================================
-    // SCREEN CAPTURE
-    // ==========================================
-
+    // ⭐ FIX: Set flag di dalam launchScreenCapture agar cancel tidak trigger loop
     private fun launchScreenCapture() {
+        hasAutoTriggeredThisSession = true
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
@@ -293,10 +260,6 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
     }
-
-    // ==========================================
-    // UI STATE
-    // ==========================================
 
     private fun updateUIState(state: String) {
         runOnUiThread {
@@ -327,7 +290,7 @@ class MainActivity : AppCompatActivity() {
                     imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_green))
                     tvStatusTitle.text = "Monitoring Active"
                     tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
-                    tvStatusDesc.text = "Screen is being shared with the parent device"
+                    tvStatusDesc.text = "Screen and audio are being shared with the parent device"
                     tvStatusPill.visibility = View.VISIBLE
                     tvStatusPill.text = "● Online"
                     btnStartScreenShare.isEnabled = false
@@ -335,10 +298,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
-
-    // ==========================================
-    // PAIRING
-    // ==========================================
 
     private fun handleScanResult(url: String) {
         try {
@@ -358,12 +317,8 @@ class MainActivity : AppCompatActivity() {
     private fun extractToken(rawInput: String): String? {
         val input = rawInput.trim()
         if (input.isEmpty()) return null
-
-        // Priority 1: token=XXXX anywhere in the string
         val tokenPattern = Regex("""[?&]token=([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
         tokenPattern.find(input)?.let { match -> return match.groupValues[1] }
-
-        // Priority 2: bare token (no whitespace, alphanumeric)
         val hasWhitespace = input.any { it.isWhitespace() }
         if (!hasWhitespace && input.matches(Regex("""[A-Za-z0-9_-]+"""))) {
             return input
@@ -439,8 +394,6 @@ class MainActivity : AppCompatActivity() {
                                 etManualCode.text?.clear()
                                 btnManualConnect.isEnabled = true
                                 updateUIState("paired")
-
-                                // ⭐ AUTO-TRIGGER: Langsung minta izin screen share
                                 autoStartScreenShareAfterPairing()
                             }
                         } catch (e: Exception) {
@@ -466,11 +419,6 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
-    /**
-     * Setelah pairing sukses, otomatis minta izin screen share.
-     * Jika izin kamera belum ada, request permission dulu — setelah granted,
-     * popup screen share akan langsung tampil (lihat requestPermissionLauncher callback).
-     */
     private fun autoStartScreenShareAfterPairing() {
         if (hasCameraPermission()) {
             launchScreenCapture()
