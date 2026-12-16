@@ -94,7 +94,8 @@ class MainActivity : AppCompatActivity() {
     private val screenCaptureLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
             if (result.resultCode == RESULT_OK && result.data != null) {
-                val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
+                // Gunakan ScreenProjectionService khusus mediaProjection
+                val serviceIntent = Intent(this, ScreenProjectionService::class.java).apply {
                     putExtra("DEVICE_ID", deviceId)
                     putExtra("DATA", result.data)
                 }
@@ -103,6 +104,8 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     startService(serviceIntent)
                 }
+                // Pastikan CoreService standby jalan agar device tetap online
+                startCoreService()
                 Toast.makeText(this, "Screen sharing started", Toast.LENGTH_SHORT).show()
                 updateUIState("active")
             } else {
