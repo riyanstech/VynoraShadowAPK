@@ -100,9 +100,7 @@ class WebRTCClient(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
-    /** Default OFF — mic tidak aktif sampai parent minta unmute */
     @Volatile private var audioEnabled: Boolean = false
-
     @Volatile private var autoPaused: Boolean = false
     @Volatile private var isAudioTransitioning: Boolean = false
 
@@ -303,10 +301,6 @@ class WebRTCClient(
         }
     }
 
-    /**
-     * Safe createOffer — kalau signaling state belum STABLE, tunggu & retry.
-     * Hindari race ketika unmute/mute/switch datang bertubi-tubi.
-     */
     private fun safeCreateOffer(attempts: Int = 5) {
         val pc = peerConnection ?: return
         val iceState = pc.iceConnectionState()
@@ -589,7 +583,6 @@ class WebRTCClient(
         return true
     }
 
-    // ⭐ Track swap — ganti video source tanpa reconnect
     private fun replaceVideoTrack() {
         val pc = peerConnection ?: run {
             Log.e(TAG, "replaceVideoTrack: pc null — abort")
@@ -754,7 +747,12 @@ class WebRTCClient(
         try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
         iceExecutor = null
 
-        // ⭐ Dispose resource lama sebelum buat PC baru (cegah leak & mic nyangkut)
+        // ⭐ FIX: cancel request in-flight + evict koneksi stale.
+        // Tanpa ini, callback answer/ICE lama bisa korupsi PC baru &
+        // offer POST bisa pakai koneksi zombie → gagal reconnect setelah network outage.
+        try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
+        try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
+
         videoSender = null
         audioSender = null
         try { audioTrack?.dispose() } catch (_: Exception) {}
@@ -802,7 +800,6 @@ class WebRTCClient(
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                     Log.d(TAG, "ICE State: $s")
-                    // ⭐ Safety: kalau ICE putus/mati, auto-release mic
                     if (s == PeerConnection.IceConnectionState.FAILED ||
                         s == PeerConnection.IceConnectionState.CLOSED
                     ) {
