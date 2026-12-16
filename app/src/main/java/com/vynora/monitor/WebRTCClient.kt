@@ -120,17 +120,6 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).post(block)
     }
 
-    /**
-     * ⭐ FIX #6: startStreaming sekarang terima Intent? (nullable)
-     *
-     * - intent != null → screen share mode (dipanggil dari ScreenShareService saat ada screen intent)
-     * - intent == null → CAMERA mode (dipanggil dari base service saat boot / pairing)
-     *
-     * Saat mode camera:
-     *  - try CAMERA_FRONT dulu (biasanya lebih berguna untuk monitoring)
-     *  - kalau gagal (no front cam), fallback CAMERA_BACK
-     *  - kalau gak ada camera permission, WebRTC mulai audio-only (masih ada heartbeat + shell)
-     */
     fun startStreaming(intent: Intent?) {
         this.screenCaptureIntent = intent
         postMain {
@@ -173,9 +162,7 @@ class WebRTCClient(
                 }
                 peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
-                // ⭐ Source initial:
-                // - Ada intent → screen
-                // - Tidak ada intent → camera (front, fallback back)
+                // Source initial: screen kalau ada intent, camera kalau tidak ada
                 if (intent != null) {
                     try {
                         startCapturerForMode(ShareMode.SCREEN)
@@ -202,14 +189,13 @@ class WebRTCClient(
                             }
                         }
                     } else {
-                        Log.w(TAG, "No CAMERA permission — WebRTC will start without video")
+                        Log.w(TAG, "No CAMERA permission — WebRTC starts without video")
                     }
                 }
 
                 createNewConnection(withDelay = false)
                 startResetPolling()
                 startCommandPolling()
-                // ⭐ Update source di server sesuai mode initial
                 if (videoSource != null) {
                     updateDeviceSource(currentMode)
                 }
@@ -220,11 +206,19 @@ class WebRTCClient(
         }
     }
 
-    /**
-     * Dipanggil dari ScreenShareService saat user grant screen permission
-     * (via ScreenPermissionActivity → startForegroundService dengan DATA extra).
-     * Switch dari camera mode → screen mode.
-     */
+    // ⭐ NEW: Force reconnect — dipanggil dari ScreenShareService saat network berubah
+    // atau saat app foreground upgrade. Restart PeerConnection tanpa restart factory.
+    fun forceReconnect(reason: String = "manual") {
+        Log.d(TAG, "forceReconnect: $reason")
+        postMain {
+            try {
+                createNewConnection(withDelay = true)
+            } catch (e: Exception) {
+                Log.e(TAG, "forceReconnect failed", e)
+            }
+        }
+    }
+
     fun updateScreenIntent(newIntent: Intent) {
         this.screenCaptureIntent = newIntent
         postMain {
@@ -245,9 +239,6 @@ class WebRTCClient(
         }
     }
 
-    // ==========================================
-    // AUDIO CONTROL
-    // ==========================================
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
         audioEnabled = enabled
@@ -374,9 +365,6 @@ class WebRTCClient(
         createOffer()
     }
 
-    // ==========================================
-    // AUTO-DETECT OTHER RECORDING APPS (API 29+)
-    // ==========================================
     private fun startAutoAudioReleaseDetection() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             Log.d(TAG, "Auto-release not available (API < 29)")
@@ -683,13 +671,11 @@ class WebRTCClient(
                     replaceVideoTrack()
                     updateDeviceSource(mode)
                 } else {
-                    // Switch ke SCREEN
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
                         replaceVideoTrack()
                         updateDeviceSource(ShareMode.SCREEN)
                     } else {
-                        // Tidak ada screen capturer tersimpan — minta user grant screen
                         val intent = Intent(context, ScreenPermissionActivity::class.java)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
@@ -800,7 +786,6 @@ class WebRTCClient(
         try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
         iceExecutor = null
 
-        // Cancel in-flight + evict stale connection
         try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
 
