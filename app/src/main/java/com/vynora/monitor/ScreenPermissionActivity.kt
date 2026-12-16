@@ -15,16 +15,9 @@ class ScreenPermissionActivity : AppCompatActivity() {
             val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
             val deviceId = prefs.getString("device_id", null)
 
-            // Tandai bahwa service sedang di-restart untuk screen (cegah offline flicker)
-            prefs.edit().putBoolean("switching_to_screen", true).apply()
-
-            // Hentikan service standby terlebih dahulu agar tipe FGS bisa berubah bersih
-            try {
-                stopService(Intent(this, ScreenShareService::class.java))
-            } catch (_: Exception) {}
-
-            // Jalankan service baru dengan tipe mediaProjection sejak awal
-            val intent = Intent(this, ScreenShareService::class.java).apply {
+            // Start ScreenProjectionService khusus mediaProjection.
+            // ScreenShareService TETAP jalan agar device tidak offline.
+            val intent = Intent(this, ScreenProjectionService::class.java).apply {
                 putExtra("DEVICE_ID", deviceId)
                 putExtra("DATA", result.data)
             }
