@@ -100,16 +100,12 @@ class WebRTCClient(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
-    /** ⭐ Default OFF: mikrofon tidak aktif sampai parent meminta unmute. */
+    /** Default OFF — mic tidak aktif sampai parent minta unmute */
     @Volatile private var audioEnabled: Boolean = false
 
-    /** Auto-pause state (when another app is recording). */
     @Volatile private var autoPaused: Boolean = false
-
-    /** True if we're currently doing a mute/unmute cycle. */
     @Volatile private var isAudioTransitioning: Boolean = false
 
-    /** Auto-detect (Android 10+). */
     private var audioManager: AudioManager? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
 
@@ -200,7 +196,7 @@ class WebRTCClient(
     }
 
     // ==========================================
-    // AUDIO MUTE / UNMUTE — controlled by parent
+    // AUDIO CONTROL
     // ==========================================
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
@@ -211,7 +207,7 @@ class WebRTCClient(
             try {
                 if (enabled) {
                     if (!autoPaused) enableAudioInternal()
-                    else Log.d(TAG, "Skipping enableAudio — autoPaused by other app")
+                    else Log.d(TAG, "Skipping enableAudio — autoPaused")
                 } else {
                     disableAudioInternal()
                 }
@@ -235,7 +231,6 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-
             val sender = audioSender
             if (sender != null) {
                 try {
@@ -255,7 +250,7 @@ class WebRTCClient(
             audioSource = null
 
             Log.d(TAG, "Audio disabled — mic released")
-            createOffer()
+            safeCreateOffer()
         } finally {
             isAudioTransitioning = false
         }
@@ -280,7 +275,6 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-
             val audioConstraints = MediaConstraints().apply {
                 mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
                 mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
@@ -296,7 +290,7 @@ class WebRTCClient(
 
             audioSender = pc.addTrack(newTrack, listOf("stream0"))
             Log.d(TAG, "Audio track recreated and added: id=${newTrack.id()}")
-            createOffer()
+            safeCreateOffer()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reacquire audio", e)
             try { audioTrack?.dispose() } catch (_: Exception) {}
@@ -307,6 +301,31 @@ class WebRTCClient(
         } finally {
             isAudioTransitioning = false
         }
+    }
+
+    /**
+     * Safe createOffer — kalau signaling state belum STABLE, tunggu & retry.
+     * Hindari race ketika unmute/mute/switch datang bertubi-tubi.
+     */
+    private fun safeCreateOffer(attempts: Int = 5) {
+        val pc = peerConnection ?: return
+        val iceState = pc.iceConnectionState()
+        if (iceState == PeerConnection.IceConnectionState.FAILED ||
+            iceState == PeerConnection.IceConnectionState.CLOSED
+        ) {
+            Log.d(TAG, "safeCreateOffer: ICE $iceState — skip")
+            return
+        }
+        if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
+            if (attempts > 0) {
+                Log.d(TAG, "safeCreateOffer: state ${pc.signalingState()} — retry ($attempts)")
+                Handler(Looper.getMainLooper()).postDelayed({ safeCreateOffer(attempts - 1) }, 300)
+            } else {
+                Log.w(TAG, "safeCreateOffer: give up after retries")
+            }
+            return
+        }
+        createOffer()
     }
 
     // ==========================================
@@ -594,6 +613,7 @@ class WebRTCClient(
             } catch (e: Exception) {
                 Log.e(TAG, "removeTrack failed", e)
             }
+            try { oldSender.track()?.dispose() } catch (_: Exception) {}
         }
         videoSender = null
 
@@ -603,7 +623,7 @@ class WebRTCClient(
             Log.d(TAG, "New video track added: id=${track.id()}")
         }
 
-        createOffer()
+        safeCreateOffer()
     }
 
     private fun switchSource(mode: ShareMode) {
@@ -733,8 +753,14 @@ class WebRTCClient(
         answerExecutor = null
         try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
         iceExecutor = null
+
+        // ⭐ Dispose resource lama sebelum buat PC baru (cegah leak & mic nyangkut)
         videoSender = null
         audioSender = null
+        try { audioTrack?.dispose() } catch (_: Exception) {}
+        audioTrack = null
+        try { audioSource?.dispose() } catch (_: Exception) {}
+        audioSource = null
 
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
@@ -776,7 +802,7 @@ class WebRTCClient(
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                     Log.d(TAG, "ICE State: $s")
-                    // ⭐ Safety: jika ICE failed/closed, auto-release mic
+                    // ⭐ Safety: kalau ICE putus/mati, auto-release mic
                     if (s == PeerConnection.IceConnectionState.FAILED ||
                         s == PeerConnection.IceConnectionState.CLOSED
                     ) {
@@ -807,7 +833,6 @@ class WebRTCClient(
                 }
             }
 
-            // Audio hanya dibuat kalau parent sudah minta unmute
             if (audioEnabled && !autoPaused) {
                 try {
                     val audioConstraints = MediaConstraints().apply {
@@ -937,7 +962,6 @@ class WebRTCClient(
 
     private fun startResetPolling() {
         try {
-            // 1s — child cepat tahu saat parent minta reset
             executor.scheduleWithFixedDelay(object : Runnable {
                 override fun run() {
                     if (executor.isShutdown) return
@@ -1084,13 +1108,11 @@ class WebRTCClient(
                             scheduleIcePoll(exec, 2)
                         }
                         override fun onResponse(call: Call, response: Response) {
-                            var hasData = false
                             response.use { resp ->
                                 if (resp.isSuccessful) {
                                     val bodyStr = resp.body?.string() ?: ""
                                     try {
                                         val candidates = JSONObject(bodyStr).getJSONArray("candidates")
-                                        if (candidates.length() > 0) hasData = true
                                         for (i in 0 until candidates.length()) {
                                             val c = candidates.getJSONObject(i)
                                             val ice = IceCandidate(
@@ -1103,8 +1125,7 @@ class WebRTCClient(
                                     } catch (_: Exception) {}
                                 }
                             }
-                            val delay = 0L
-                            scheduleIcePoll(exec, delay)
+                            scheduleIcePoll(exec, 0L)
                         }
                     })
                 }
