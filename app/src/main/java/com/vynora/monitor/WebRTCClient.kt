@@ -122,29 +122,26 @@ class WebRTCClient(
                 eglBase = EglBase.create()
 
                 // ==========================================
-                // AUDIO DEVICE MODULE — CLEAN AUDIO CONFIG
+                // ADM — RAW MIC, NO AGGRESSIVE PROCESSING
                 // ==========================================
-                // VOICE_COMMUNICATION: pakai DSP HP (echo cancel + noise suppress).
-                // 48000 Hz: HD voice, WebRTC optimal.
-                // Low latency: kurangi delay.
-                // Hardware AEC/NS: fallback otomatis ke software jika tidak ada.
-                //
-                // ⚠️ setAudioBuffers() TIDAK ADA di Builder — buffer size
-                //    dikelola internal oleh WebRtcAudioRecord/WebRtcAudioTrack.
+                // MIC source: raw, minimal Android processing
+                // HW AEC off: avoid double-processing artifacts
+                // HW NS off: avoid "musical noise"
+                // Low latency off: avoid timing glitches
                 val adm = try {
                     JavaAudioDeviceModule.builder(context)
-                        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+                        .setAudioSource(MediaRecorder.AudioSource.MIC)
                         .setSampleRate(48000)
-                        .setUseHardwareAcousticEchoCanceler(true)
-                        .setUseHardwareNoiseSuppressor(true)
-                        .setUseLowLatency(true)
+                        .setUseHardwareAcousticEchoCanceler(false)
+                        .setUseHardwareNoiseSuppressor(false)
+                        .setUseLowLatency(false)
                         .createAudioDeviceModule()
                 } catch (e: Exception) {
-                    Log.e(TAG, "AudioDeviceModule setup failed — retry with defaults", e)
+                    Log.e(TAG, "ADM setup failed — retry with defaults", e)
                     try {
                         JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
                     } catch (e2: Exception) {
-                        Log.e(TAG, "AudioDeviceModule fallback failed", e2)
+                        Log.e(TAG, "ADM fallback failed", e2)
                         null
                     }
                 }
@@ -193,15 +190,99 @@ class WebRTCClient(
         }
     }
 
+    // ==========================================
+    // AUDIO MUTE / UNMUTE — FULL RELEASE
+    // ==========================================
+    /**
+     * Full mic release / reacquire with renegotiation.
+     *
+     * Mute: remove audio track → dispose source → mic released → WhatsApp can record
+     * Unmute: recreate source + track → add to PC → renegotiate → audio resumes
+     */
     fun setAudioEnabled(enabled: Boolean) {
+        if (audioEnabled == enabled) return
         audioEnabled = enabled
+
         postMain {
             try {
-                audioTrack?.setEnabled(enabled)
-                Log.d(TAG, "Audio ${if (enabled) "enabled" else "muted"}")
+                if (enabled) {
+                    enableAudio()
+                } else {
+                    disableAudio()
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to toggle audio", e)
             }
+        }
+    }
+
+    private fun disableAudio() {
+        // 1. Mute at ADM level
+        try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
+
+        // 2. Remove audio track from peer connection
+        val sender = audioSender
+        if (sender != null) {
+            try {
+                peerConnection?.removeTrack(sender)
+                Log.d(TAG, "Audio track removed from PC")
+            } catch (e: Exception) {
+                Log.e(TAG, "removeTrack failed", e)
+            }
+        }
+        audioSender = null
+
+        // 3. Dispose track (stop sending)
+        try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
+        try { audioTrack?.dispose() } catch (_: Exception) {}
+        audioTrack = null
+
+        // 4. Dispose source (releases AudioRecord → releases mic)
+        try { audioSource?.setEnabled(false) } catch (_: Exception) {}
+        try { audioSource?.dispose() } catch (_: Exception) {}
+        audioSource = null
+
+        Log.d(TAG, "Audio disabled — mic released")
+
+        // 5. Renegotiate (SDP without audio)
+        createOffer()
+    }
+
+    private fun enableAudio() {
+        val factory = peerConnectionFactory
+        val pc = peerConnection
+        if (factory == null || pc == null) {
+            Log.e(TAG, "enableAudio: factory/pc null")
+            return
+        }
+
+        // 1. Unmute ADM
+        try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Exception) {}
+
+        // 2. Create fresh audio source + track
+        try {
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            }
+            val newSource = factory.createAudioSource(audioConstraints)
+            val newTrack = factory.createAudioTrack("audio0", newSource)
+            newSource.setEnabled(true)
+            newTrack.setEnabled(true)
+
+            audioSource = newSource
+            audioTrack = newTrack
+
+            // 3. Add track to peer connection
+            audioSender = pc.addTrack(newTrack, listOf("stream0"))
+            Log.d(TAG, "Audio track recreated and added: id=${newTrack.id()}")
+
+            // 4. Renegotiate (SDP with audio)
+            createOffer()
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to reacquire audio", e)
         }
     }
 
@@ -601,27 +682,28 @@ class WebRTCClient(
                 }
             }
 
-            try {
-                val audioConstraints = MediaConstraints().apply {
-                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation2", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl2", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression2", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
-                    mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
+            // Only add audio if audioEnabled (not muted)
+            if (audioEnabled) {
+                try {
+                    val audioConstraints = MediaConstraints().apply {
+                        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+                        mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                    }
+                    val newAudioSource = factory.createAudioSource(audioConstraints)
+                    val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
+                    newAudioSource.setEnabled(true)
+                    newAudioTrack.setEnabled(true)
+                    audioSource = newAudioSource
+                    audioTrack = newAudioTrack
+                    audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
+                    Log.d(TAG, "Audio track added: id=${newAudioTrack.id()}")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to setup audio track", e)
                 }
-                val newAudioSource = factory.createAudioSource(audioConstraints)
-                val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
-                audioSource = newAudioSource
-                audioTrack = newAudioTrack
-                audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
-                newAudioTrack.setEnabled(audioEnabled)
-                Log.d(TAG, "Audio track added: id=${newAudioTrack.id()}, enabled=$audioEnabled")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to setup audio track", e)
+            } else {
+                Log.d(TAG, "Audio disabled — skipping track creation")
             }
 
             createOffer()
@@ -689,7 +771,7 @@ class WebRTCClient(
         }
 
         val fmtpPrefix = "a=fmtp:$opusPayload "
-        val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=32000;stereo=0;sprop-stereo=0;usedtx=0;maxplaybackrate=48000;sprop-maxcapturerate=48000"
+        val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=64000;stereo=0;usedtx=0"
 
         for (line in lines) {
             if (line.startsWith(fmtpPrefix)) {
@@ -718,11 +800,11 @@ class WebRTCClient(
             val ap = audioSender?.parameters
             if (ap != null && !ap.encodings.isNullOrEmpty()) {
                 ap.encodings.forEach { enc ->
-                    enc.maxBitrateBps = 32_000
-                    enc.minBitrateBps = 16_000
+                    enc.maxBitrateBps = 64_000
+                    enc.minBitrateBps = 32_000
                 }
                 audioSender?.setParameters(ap)
-                Log.d(TAG, "Audio bitrate set: 32kbps")
+                Log.d(TAG, "Audio bitrate set: 64kbps")
             }
         } catch (e: Exception) {
             Log.e(TAG, "applyBitrate error", e)
@@ -807,10 +889,6 @@ class WebRTCClient(
             exec.schedule(object : Runnable {
                 override fun run() {
                     if (exec.isShutdown) return
-                    if (peerConnection?.remoteDescription != null) {
-                        exec.shutdown()
-                        return
-                    }
                     signalingClient.newCall(
                         Request.Builder()
                             .url("$API_BASE/api/signaling/answer?device_id=$deviceId&timeout=8")
@@ -834,15 +912,21 @@ class WebRTCClient(
                                             peerConnection?.setRemoteDescription(object : SdpObserver {
                                                 override fun onCreateSuccess(p0: SessionDescription?) {}
                                                 override fun onCreateFailure(p0: String?) {}
-                                                override fun onSetSuccess() {}
-                                                override fun onSetFailure(e: String?) {}
+                                                override fun onSetSuccess() {
+                                                    Log.d(TAG, "Remote description set (answer)")
+                                                }
+                                                override fun onSetFailure(e: String?) {
+                                                    Log.e(TAG, "setRemoteDescription failed: $e")
+                                                }
                                             }, answer)
                                         }
-                                        exec.shutdown()
                                     } catch (_: Exception) {}
                                 }
                             }
-                            if (!hasData && !exec.isShutdown) {
+                            if (hasData) {
+                                // Got answer, stop polling (will restart on next renegotiation)
+                                exec.shutdown()
+                            } else if (!exec.isShutdown) {
                                 scheduleAnswerPoll(exec, 0)
                             }
                         }
