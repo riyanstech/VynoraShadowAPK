@@ -100,10 +100,16 @@ class WebRTCClient(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
-    @Volatile private var audioEnabled: Boolean = true
+    /** ⭐ Default OFF: mikrofon tidak aktif sampai parent meminta unmute. */
+    @Volatile private var audioEnabled: Boolean = false
+
+    /** Auto-pause state (when another app is recording). */
     @Volatile private var autoPaused: Boolean = false
+
+    /** True if we're currently doing a mute/unmute cycle. */
     @Volatile private var isAudioTransitioning: Boolean = false
 
+    /** Auto-detect (Android 10+). */
     private var audioManager: AudioManager? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
 
@@ -194,7 +200,7 @@ class WebRTCClient(
     }
 
     // ==========================================
-    // AUDIO MUTE / UNMUTE
+    // AUDIO MUTE / UNMUTE — controlled by parent
     // ==========================================
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
@@ -218,8 +224,14 @@ class WebRTCClient(
     fun isAudioEnabled(): Boolean = audioEnabled
 
     private fun disableAudioInternal() {
-        if (isAudioTransitioning) return
-        if (audioSource == null && audioTrack == null && audioSender == null) return
+        if (isAudioTransitioning) {
+            Log.d(TAG, "disableAudio: skipped (transitioning)")
+            return
+        }
+        if (audioSource == null && audioTrack == null && audioSender == null) {
+            Log.d(TAG, "disableAudio: already disabled")
+            return
+        }
 
         isAudioTransitioning = true
         try {
@@ -251,8 +263,14 @@ class WebRTCClient(
     }
 
     private fun enableAudioInternal() {
-        if (isAudioTransitioning) return
-        if (audioSource != null || audioTrack != null || audioSender != null) return
+        if (isAudioTransitioning) {
+            Log.d(TAG, "enableAudio: skipped (transitioning)")
+            return
+        }
+        if (audioSource != null || audioTrack != null || audioSender != null) {
+            Log.d(TAG, "enableAudio: already enabled")
+            return
+        }
 
         val factory = peerConnectionFactory
         val pc = peerConnection
@@ -309,7 +327,6 @@ class WebRTCClient(
                 override fun onRecordingConfigChanged(
                     configs: MutableList<AudioRecordingConfiguration>?
                 ) {
-                    // ⭐ FIX: reflection agar compile di compileSdk berapapun
                     val hasOther = configs?.any { cfg ->
                         val pkg = readClientPackageName(cfg)
                         pkg != null &&
@@ -328,7 +345,6 @@ class WebRTCClient(
         }
     }
 
-    /** Safe getter untuk AudioRecordingConfiguration.getClientPackageName(). */
     private fun readClientPackageName(cfg: AudioRecordingConfiguration): String? {
         return try {
             cfg.javaClass.getMethod("getClientPackageName").invoke(cfg) as? String
@@ -556,9 +572,7 @@ class WebRTCClient(
         return true
     }
 
-    // ==========================================
-    // ⭐ FIX: TRACK SWAP — ganti source tanpa reconnect
-    // ==========================================
+    // ⭐ Track swap — ganti video source tanpa reconnect
     private fun replaceVideoTrack() {
         val pc = peerConnection ?: run {
             Log.e(TAG, "replaceVideoTrack: pc null — abort")
@@ -591,7 +605,6 @@ class WebRTCClient(
             Log.d(TAG, "New video track added: id=${track.id()}")
         }
 
-        // Renegotiate — parent akan terima offer baru via renegotiation poll
         createOffer()
     }
 
@@ -602,15 +615,11 @@ class WebRTCClient(
         postMain {
             try {
                 if (mode == ShareMode.CAMERA_FRONT || mode == ShareMode.CAMERA_BACK) {
-                    // Dispose old camera (jika ada). Screen capturer tetap hidup.
-                    if (cameraCapturer != null) {
-                        disposeCameraCapturer()
-                    }
+                    if (cameraCapturer != null) disposeCameraCapturer()
                     startCapturerForMode(mode)
                     replaceVideoTrack()
                     updateDeviceSource(mode)
                 } else {
-                    // Screen
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
                         replaceVideoTrack()
@@ -732,10 +741,6 @@ class WebRTCClient(
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
 
-        // ⭐ FIX: JANGAN evict connection pool — biarkan TCP/TLS hangat
-        // try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
-        // try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
-
         val delayMs = if (withDelay) 600L else 0L
         Handler(Looper.getMainLooper()).postDelayed({
             val factory = peerConnectionFactory ?: return@postDelayed
@@ -773,6 +778,18 @@ class WebRTCClient(
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                     Log.d(TAG, "ICE State: $s")
+                    // ⭐ Safety: jika ICE failed/closed, auto-release mic
+                    if (s == PeerConnection.IceConnectionState.FAILED ||
+                        s == PeerConnection.IceConnectionState.CLOSED
+                    ) {
+                        postMain {
+                            if (audioEnabled) {
+                                Log.d(TAG, "ICE $s — auto release mic")
+                                audioEnabled = false
+                                try { disableAudioInternal() } catch (_: Exception) {}
+                            }
+                        }
+                    }
                 }
                 override fun onIceConnectionReceivingChange(r: Boolean) {}
                 override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
@@ -792,6 +809,7 @@ class WebRTCClient(
                 }
             }
 
+            // Audio hanya dibuat kalau parent sudah minta unmute
             if (audioEnabled && !autoPaused) {
                 try {
                     val audioConstraints = MediaConstraints().apply {
@@ -921,7 +939,7 @@ class WebRTCClient(
 
     private fun startResetPolling() {
         try {
-            // ⭐ FIX: 5s → 1s agar child cepat tahu saat parent minta reset
+            // 1s — child cepat tahu saat parent minta reset
             executor.scheduleWithFixedDelay(object : Runnable {
                 override fun run() {
                     if (executor.isShutdown) return
@@ -1087,7 +1105,6 @@ class WebRTCClient(
                                     } catch (_: Exception) {}
                                 }
                             }
-                            // ⭐ FIX: delay 0 di kedua kasus — long-poll server yang jaga
                             val delay = 0L
                             scheduleIcePoll(exec, delay)
                         }
