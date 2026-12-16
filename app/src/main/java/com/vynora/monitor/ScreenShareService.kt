@@ -93,20 +93,18 @@ class ScreenShareService : Service() {
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (screenIntent != null) {
                     var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    if (hasCameraPerm) {
-                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                    }
-                    if (hasMicPerm) {
-                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    }
+                    if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                     t
                 } else {
-                    val saved = p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                    if (hasMicPerm) saved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else saved
+                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    t
                 }
             } else 0
 
-            Log.d(TAG, "Starting FGS with type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
+            Log.d(TAG, "Starting FGS type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm, screen=${screenIntent != null})")
 
             var fgsStarted = false
             try {
@@ -116,9 +114,7 @@ class ScreenShareService : Service() {
                     startForeground(NOTIFICATION_ID, notification)
                 }
                 fgsStarted = true
-                if (fgsType != 0) {
-                    p.edit().putInt("fgs_type", fgsType).apply()
-                }
+                if (fgsType != 0) p.edit().putInt("fgs_type", fgsType).apply()
             } catch (e: Exception) {
                 Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
                 try {
@@ -150,9 +146,20 @@ class ScreenShareService : Service() {
             }
 
             if (screenIntent != null) {
-                try { webRTCClient?.close() } catch (_: Exception) {}
-                webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                webRTCClient?.startStreaming(screenIntent)
+                if (webRTCClient != null) {
+                    Log.d(TAG, "Screen intent received — updating existing WebRTCClient")
+                    webRTCClient?.updateScreenIntent(screenIntent)
+                } else {
+                    Log.d(TAG, "Creating WebRTCClient with screen intent")
+                    webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
+                    webRTCClient?.startStreaming(screenIntent)
+                }
+            } else {
+                if (webRTCClient == null) {
+                    Log.d(TAG, "Creating WebRTCClient in standby mode (no screen intent)")
+                    webRTCClient = WebRTCClient(this, currentDeviceId!!, null)
+                    webRTCClient?.startStreaming(null)
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
