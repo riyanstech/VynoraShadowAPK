@@ -68,9 +68,6 @@ class WebRTCClient(
     private val TAG = "VYNORA_WEBRTC"
     private val API_BASE = "https://vynora-shadow.vercel.app"
 
-    private val STANDBY_GRACE_STOP_MS = 15_000L
-    private val STANDBY_GRACE_ICE_MS = 60_000L
-
     private val signalingClient = OkHttpClient.Builder()
         .readTimeout(15, TimeUnit.SECONDS)
         .connectTimeout(5, TimeUnit.SECONDS)
@@ -103,7 +100,9 @@ class WebRTCClient(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
+    /** Default OFF — mic tidak aktif sampai parent minta unmute */
     @Volatile private var audioEnabled: Boolean = false
+
     @Volatile private var autoPaused: Boolean = false
     @Volatile private var isAudioTransitioning: Boolean = false
 
@@ -114,81 +113,62 @@ class WebRTCClient(
     private var peerConnection: PeerConnection? = null
     private var videoSender: RtpSender? = null
 
-    private var currentMode: ShareMode = ShareMode.CAMERA_FRONT
+    private var currentMode: ShareMode = ShareMode.SCREEN
     @Volatile private var isSwitching = false
     private var answerExecutor: ScheduledExecutorService? = null
     private var iceExecutor: ScheduledExecutorService? = null
-
-    @Volatile private var awaitingScreenPermission = false
-    @Volatile private var parentRequestedStream = false
-    private var standbyDisposeRunnable: Runnable? = null
 
     private fun postMain(block: () -> Unit) {
         Handler(Looper.getMainLooper()).post(block)
     }
 
-    fun startStreaming(intent: Intent?) {
+    fun startStreaming(intent: Intent) {
         this.screenCaptureIntent = intent
         postMain {
             try {
-                if (!factoryInitialized) {
-                    PeerConnectionFactory.initialize(
-                        PeerConnectionFactory.InitializationOptions.builder(context)
-                            .createInitializationOptions()
+                PeerConnectionFactory.initialize(
+                    PeerConnectionFactory.InitializationOptions.builder(context)
+                        .createInitializationOptions()
+                )
+                eglBase = EglBase.create()
+
+                val adm = try {
+                    JavaAudioDeviceModule.builder(context)
+                        .setAudioSource(MediaRecorder.AudioSource.MIC)
+                        .setSampleRate(48000)
+                        .setUseHardwareAcousticEchoCanceler(false)
+                        .setUseHardwareNoiseSuppressor(false)
+                        .setUseLowLatency(false)
+                        .createAudioDeviceModule()
+                } catch (e: Exception) {
+                    Log.e(TAG, "ADM setup failed — retry with defaults", e)
+                    try {
+                        JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
+                    } catch (e2: Exception) {
+                        Log.e(TAG, "ADM fallback failed", e2)
+                        null
+                    }
+                }
+                audioDeviceModule = adm
+                Log.d(TAG, "ADM created: ${if (adm != null) "YES" else "NO"}")
+
+                val factoryBuilder = PeerConnectionFactory.builder()
+                    .setVideoEncoderFactory(
+                        DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
                     )
-                    factoryInitialized = true
+                    .setVideoDecoderFactory(
+                        DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
+                    )
+                if (adm != null) {
+                    factoryBuilder.setAudioDeviceModule(adm)
                 }
+                peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
-                if (eglBase == null) {
-                    eglBase = EglBase.create()
-                }
-
-                if (peerConnectionFactory == null) {
-                    val adm = try {
-                        JavaAudioDeviceModule.builder(context)
-                            .setAudioSource(MediaRecorder.AudioSource.MIC)
-                            .setSampleRate(48000)
-                            .setUseHardwareAcousticEchoCanceler(false)
-                            .setUseHardwareNoiseSuppressor(false)
-                            .setUseLowLatency(false)
-                            .createAudioDeviceModule()
-                    } catch (e: Exception) {
-                        Log.e(TAG, "ADM setup failed — retry with defaults", e)
-                        try {
-                            JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
-                        } catch (e2: Exception) {
-                            Log.e(TAG, "ADM fallback failed", e2)
-                            null
-                        }
-                    }
-                    audioDeviceModule = adm
-
-                    val factoryBuilder = PeerConnectionFactory.builder()
-                        .setVideoEncoderFactory(
-                            DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
-                        )
-                        .setVideoDecoderFactory(
-                            DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
-                        )
-                    if (adm != null) {
-                        factoryBuilder.setAudioDeviceModule(adm)
-                    }
-                    peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
-                }
-
-                if (intent != null) {
-                    parentRequestedStream = true
-                    currentMode = ShareMode.SCREEN
-                    screenCaptureIntent = intent
-                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
-                } else {
-                    currentMode = ShareMode.CAMERA_FRONT
-                    updateDeviceSource(ShareMode.CAMERA_FRONT)
-                    Log.d(TAG, "startStreaming standby mode: camera_front")
-                }
-
+                startCapturerForMode(ShareMode.SCREEN)
+                createNewConnection(withDelay = false)
                 startResetPolling()
                 startCommandPolling()
+                updateDeviceSource(ShareMode.SCREEN)
                 startAutoAudioReleaseDetection()
             } catch (e: Exception) {
                 Log.e(TAG, "FATAL ERROR in startStreaming", e)
@@ -198,163 +178,26 @@ class WebRTCClient(
 
     fun updateScreenIntent(newIntent: Intent) {
         this.screenCaptureIntent = newIntent
-        awaitingScreenPermission = false
-        parentRequestedStream = true
-
         postMain {
-            cancelStandbyDispose()
-            if (isSwitching) {
-                Log.d(TAG, "updateScreenIntent: already switching, posting delayed")
-                Handler(Looper.getMainLooper()).postDelayed({
-                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
-                }, 500)
-            } else {
-                safeSwitchCapturerAndPC(ShareMode.SCREEN)
+            isSwitching = true
+            try {
+                disposeCameraCapturer()
+                disposeScreenCapturer()
+                currentMode = ShareMode.SCREEN
+                startCapturerForMode(ShareMode.SCREEN)
+                createNewConnection(withDelay = true)
+                updateDeviceSource(ShareMode.SCREEN)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to switch to screen via new intent", e)
+            } finally {
+                isSwitching = false
             }
         }
     }
 
-    private fun cancelStandbyDispose() {
-        standbyDisposeRunnable?.let {
-            try { Handler(Looper.getMainLooper()).removeCallbacks(it) } catch (_: Exception) {}
-        }
-        standbyDisposeRunnable = null
-    }
-
-    private fun scheduleStandbyDispose(graceMs: Long) {
-        cancelStandbyDispose()
-        val r = Runnable {
-            Log.d(TAG, "standby grace expired — disposing captures")
-            postMain {
-                if (peerConnection == null) {
-                    val wasScreen = (currentMode == ShareMode.SCREEN)
-                    disposeAllCapturers()
-                    screenCaptureIntent = null
-                    if (wasScreen) dropProjectionFgsType()
-                }
-            }
-        }
-        standbyDisposeRunnable = r
-        Handler(Looper.getMainLooper()).postDelayed(r, graceMs)
-    }
-
-    private fun dropProjectionFgsType() {
-        try {
-            val intent = Intent(context, ScreenShareService::class.java).apply {
-                putExtra("DROP_PROJECTION", true)
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
-        } catch (_: Exception) {}
-    }
-
-    private fun closePeerConnectionSafely() {
-        try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
-        answerExecutor = null
-        try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
-        iceExecutor = null
-        try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
-
-        audioEnabled = false
-        audioSender = null
-        try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
-        try { audioTrack?.dispose() } catch (_: Exception) {}
-        audioTrack = null
-        try { audioSource?.dispose() } catch (_: Exception) {}
-        audioSource = null
-
-        val oldVideoSender = videoSender
-        if (oldVideoSender != null) {
-            try { oldVideoSender.track()?.setEnabled(false) } catch (_: Exception) {}
-            try { peerConnection?.removeTrack(oldVideoSender) } catch (_: Exception) {}
-            try { oldVideoSender.track()?.dispose() } catch (_: Exception) {}
-        }
-        videoSender = null
-
-        val pc = peerConnection
-        peerConnection = null
-        try { pc?.close() } catch (_: Exception) {}
-    }
-
-    private fun enterStandby(graceMs: Long, reason: String) {
-        Log.d(TAG, "enterStandby ($reason) grace=${graceMs}ms")
-        parentRequestedStream = false
-        postMain {
-            closePeerConnectionSafely()
-            if (currentMode == ShareMode.SCREEN || currentMode == ShareMode.CAMERA_FRONT || currentMode == ShareMode.CAMERA_BACK) {
-                if (currentMode == ShareMode.SCREEN) {
-                    dropProjectionFgsType()
-                }
-            }
-            scheduleStandbyDispose(graceMs)
-        }
-    }
-
-    private fun requestScreenPermission() {
-        if (!parentRequestedStream) {
-            Log.d(TAG, "requestScreenPermission: parent not requesting")
-            return
-        }
-        if (awaitingScreenPermission) {
-            Log.d(TAG, "requestScreenPermission: already awaiting")
-            return
-        }
-        awaitingScreenPermission = true
-        Log.d(TAG, "Launching ScreenPermissionActivity (camera untouched until consent)")
-        try {
-            val intent = Intent(context, ScreenPermissionActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to launch ScreenPermissionActivity", e)
-            awaitingScreenPermission = false
-            return
-        }
-        Handler(Looper.getMainLooper()).postDelayed(
-            { awaitingScreenPermission = false },
-            30_000
-        )
-    }
-
-    private fun handleWakeRequest() {
-        parentRequestedStream = true
-        postMain {
-            cancelStandbyDispose()
-            when (currentMode) {
-                ShareMode.SCREEN -> {
-                    if (screenCapturer != null && restoreScreenCapturer()) {
-                        createNewConnection(withDelay = false)
-                        updateDeviceSource(ShareMode.SCREEN)
-                    } else if (screenCaptureIntent != null) {
-                        try {
-                            safeSwitchCapturerAndPC(ShareMode.SCREEN)
-                        } catch (e: Exception) {
-                            Log.e(TAG, "wake screen stored intent failed", e)
-                            screenCaptureIntent = null
-                            requestScreenPermission()
-                        }
-                    } else {
-                        requestScreenPermission()
-                    }
-                }
-                ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
-                    try {
-                        if (videoSource == null) {
-                            startCapturerForMode(currentMode)
-                        }
-                        createNewConnection(withDelay = false)
-                        updateDeviceSource(currentMode)
-                    } catch (e: Exception) {
-                        Log.e(TAG, "handleWakeRequest camera failed", e)
-                    }
-                }
-            }
-        }
-    }
-
+    // ==========================================
+    // AUDIO CONTROL
+    // ==========================================
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
         audioEnabled = enabled
@@ -377,14 +220,25 @@ class WebRTCClient(
     fun isAudioEnabled(): Boolean = audioEnabled
 
     private fun disableAudioInternal() {
-        if (isAudioTransitioning) return
-        if (audioSource == null && audioTrack == null && audioSender == null) return
+        if (isAudioTransitioning) {
+            Log.d(TAG, "disableAudio: skipped (transitioning)")
+            return
+        }
+        if (audioSource == null && audioTrack == null && audioSender == null) {
+            Log.d(TAG, "disableAudio: already disabled")
+            return
+        }
 
         isAudioTransitioning = true
         try {
             val sender = audioSender
             if (sender != null) {
-                try { peerConnection?.removeTrack(sender) } catch (_: Exception) {}
+                try {
+                    peerConnection?.removeTrack(sender)
+                    Log.d(TAG, "Audio track removed from PC")
+                } catch (e: Exception) {
+                    Log.e(TAG, "removeTrack failed", e)
+                }
             }
             audioSender = null
 
@@ -403,8 +257,14 @@ class WebRTCClient(
     }
 
     private fun enableAudioInternal() {
-        if (isAudioTransitioning) return
-        if (audioSource != null || audioTrack != null || audioSender != null) return
+        if (isAudioTransitioning) {
+            Log.d(TAG, "enableAudio: skipped (transitioning)")
+            return
+        }
+        if (audioSource != null || audioTrack != null || audioSender != null) {
+            Log.d(TAG, "enableAudio: already enabled")
+            return
+        }
 
         val factory = peerConnectionFactory
         val pc = peerConnection
@@ -427,6 +287,7 @@ class WebRTCClient(
 
             audioSource = newSource
             audioTrack = newTrack
+
             audioSender = pc.addTrack(newTrack, listOf("stream0"))
             Log.d(TAG, "Audio track recreated and added: id=${newTrack.id()}")
             safeCreateOffer()
@@ -442,28 +303,43 @@ class WebRTCClient(
         }
     }
 
+    /**
+     * Safe createOffer — kalau signaling state belum STABLE, tunggu & retry.
+     * Hindari race ketika unmute/mute/switch datang bertubi-tubi.
+     */
     private fun safeCreateOffer(attempts: Int = 5) {
         val pc = peerConnection ?: return
         val iceState = pc.iceConnectionState()
         if (iceState == PeerConnection.IceConnectionState.FAILED ||
             iceState == PeerConnection.IceConnectionState.CLOSED
-        ) return
+        ) {
+            Log.d(TAG, "safeCreateOffer: ICE $iceState — skip")
+            return
+        }
         if (pc.signalingState() != PeerConnection.SignalingState.STABLE) {
             if (attempts > 0) {
-                Handler(Looper.getMainLooper()).postDelayed(
-                    { safeCreateOffer(attempts - 1) }, 300
-                )
+                Log.d(TAG, "safeCreateOffer: state ${pc.signalingState()} — retry ($attempts)")
+                Handler(Looper.getMainLooper()).postDelayed({ safeCreateOffer(attempts - 1) }, 300)
+            } else {
+                Log.w(TAG, "safeCreateOffer: give up after retries")
             }
             return
         }
         createOffer()
     }
 
+    // ==========================================
+    // AUTO-DETECT OTHER RECORDING APPS (API 29+)
+    // ==========================================
     private fun startAutoAudioReleaseDetection() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            Log.d(TAG, "Auto-release not available (API < 29)")
+            return
+        }
         try {
             val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             audioManager = am
+
             val callback = object : AudioManager.AudioRecordingCallback() {
                 override fun onRecordingConfigChanged(
                     configs: MutableList<AudioRecordingConfiguration>?
@@ -480,6 +356,7 @@ class WebRTCClient(
             }
             recordingCallback = callback
             am.registerAudioRecordingCallback(callback, null)
+            Log.d(TAG, "Auto-release monitoring started (API 29+)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start auto-release monitoring", e)
         }
@@ -488,12 +365,16 @@ class WebRTCClient(
     private fun readClientPackageName(cfg: AudioRecordingConfiguration): String? {
         return try {
             cfg.javaClass.getMethod("getClientPackageName").invoke(cfg) as? String
-        } catch (_: Exception) { null }
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun stopAutoAudioReleaseDetection() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingCallback != null) {
-            try { audioManager?.unregisterAudioRecordingCallback(recordingCallback!!) } catch (_: Exception) {}
+            try {
+                audioManager?.unregisterAudioRecordingCallback(recordingCallback!!)
+            } catch (_: Exception) {}
             recordingCallback = null
         }
     }
@@ -501,21 +382,30 @@ class WebRTCClient(
     private fun handleOtherRecordingChange(otherAppRecording: Boolean) {
         if (!audioEnabled) return
         if (isSwitching || isAudioTransitioning) return
+
         if (otherAppRecording && !autoPaused) {
+            Log.d(TAG, "Auto-pause: another app recording — releasing mic")
             autoPaused = true
             postMain { disableAudioInternal() }
         } else if (!otherAppRecording && autoPaused) {
+            Log.d(TAG, "Auto-resume: other app stopped — reacquiring mic")
             autoPaused = false
             if (audioEnabled) postMain { enableAudioInternal() }
         }
     }
 
     fun close() {
-        cancelStandbyDispose()
         postMain {
             try { stopAutoAudioReleaseDetection() } catch (_: Exception) {}
-            closePeerConnectionSafely()
             disposeAllCapturers()
+            try { peerConnection?.close() } catch (_: Exception) {}
+            peerConnection = null
+            videoSender = null
+            audioSender = null
+            try { audioTrack?.dispose() } catch (_: Exception) {}
+            audioTrack = null
+            try { audioSource?.dispose() } catch (_: Exception) {}
+            audioSource = null
             try { peerConnectionFactory?.dispose() } catch (_: Exception) {}
             peerConnectionFactory = null
             try { audioDeviceModule?.release() } catch (_: Exception) {}
@@ -532,62 +422,6 @@ class WebRTCClient(
         try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
         try { commandClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { commandClient.connectionPool.evictAll() } catch (_: Exception) {}
-    }
-
-    private fun stopScreenCapturerOnly() {
-        screenCapturerGeneration++
-        isScreenCapturerRunning = false
-        try { screenCapturer?.stopCapture() } catch (_: Exception) {}
-    }
-
-    private fun disposeScreenCapturerDelayed(delayMs: Long = 400L) {
-        screenCapturerGeneration++
-        val capturer = screenCapturer
-        val source = screenVideoSource
-        val helper = screenSurfaceTextureHelper
-
-        if (videoCapturer === capturer) videoCapturer = null
-        if (videoSource === source) videoSource = null
-        if (surfaceTextureHelper === helper) surfaceTextureHelper = null
-
-        screenCapturer = null
-        screenVideoSource = null
-        screenSurfaceTextureHelper = null
-        isScreenCapturerRunning = false
-
-        if (capturer == null && source == null && helper == null) return
-
-        Handler(Looper.getMainLooper()).postDelayed({
-            try { capturer?.dispose() } catch (_: Exception) {}
-            try { source?.dispose() } catch (_: Exception) {}
-            try { helper?.dispose() } catch (_: Exception) {}
-        }, delayMs)
-    }
-
-    private fun stopCameraCapturerOnly() {
-        try { cameraCapturer?.stopCapture() } catch (_: Exception) {}
-    }
-
-    private fun disposeCameraCapturerDelayed(delayMs: Long = 400L) {
-        val capturer = cameraCapturer
-        val source = cameraVideoSource
-        val helper = cameraSurfaceTextureHelper
-
-        if (videoCapturer === capturer) videoCapturer = null
-        if (videoSource === source) videoSource = null
-        if (surfaceTextureHelper === helper) surfaceTextureHelper = null
-
-        cameraCapturer = null
-        cameraVideoSource = null
-        cameraSurfaceTextureHelper = null
-
-        if (capturer == null && source == null && helper == null) return
-
-        Handler(Looper.getMainLooper()).postDelayed({
-            try { capturer?.dispose() } catch (_: Exception) {}
-            try { source?.dispose() } catch (_: Exception) {}
-            try { helper?.dispose() } catch (_: Exception) {}
-        }, delayMs)
     }
 
     private fun disposeScreenCapturer() {
@@ -670,11 +504,7 @@ class WebRTCClient(
                         override fun onStop() {
                             if (myGeneration != screenCapturerGeneration) return
                             Log.d(TAG, "MediaProjection stopped externally")
-                            postMain {
-                                stopScreenCapturerOnly()
-                                disposeScreenCapturerDelayed()
-                                dropProjectionFgsType()
-                            }
+                            postMain { disposeScreenCapturer() }
                         }
                     })
                 }
@@ -699,6 +529,7 @@ class WebRTCClient(
                     val dm = context.resources.displayMetrics
                     val (w, h) = computeCaptureSize(dm.widthPixels, dm.heightPixels, 1920)
                     newCapturer.startCapture(w, h, 30)
+
                     screenCapturer = newCapturer
                     screenVideoSource = newSource
                     screenSurfaceTextureHelper = newHelper
@@ -706,6 +537,7 @@ class WebRTCClient(
                 }
                 else -> {
                     newCapturer.startCapture(1280, 720, 30)
+
                     cameraCapturer = newCapturer
                     cameraVideoSource = newSource
                     cameraSurfaceTextureHelper = newHelper
@@ -721,6 +553,7 @@ class WebRTCClient(
             try { newCapturer?.dispose() } catch (_: Exception) {}
             try { newSource.dispose() } catch (_: Exception) {}
             try { newHelper.dispose() } catch (_: Exception) {}
+
             if (mode == ShareMode.SCREEN) {
                 screenCapturer = null
                 screenVideoSource = null
@@ -756,78 +589,78 @@ class WebRTCClient(
         return true
     }
 
-    private fun safeSwitchCapturerAndPC(targetMode: ShareMode) {
-        isSwitching = true
-        postMain {
-            try {
-                cancelStandbyDispose()
-
-                // 1. Tutup PC & track lama terlebih dahulu (tanpa dispose capturer sinkron)
-                closePeerConnectionSafely()
-
-                // 2. Hentikan capture lama (stopCapture aman; dispose ditunda 400ms)
-                if (targetMode == ShareMode.SCREEN) {
-                    stopCameraCapturerOnly()
-                    disposeCameraCapturerDelayed(400L)
-                    stopScreenCapturerOnly()
-                    disposeScreenCapturerDelayed(400L)
-                } else {
-                    stopScreenCapturerOnly()
-                    disposeScreenCapturerDelayed(400L)
-                    dropProjectionFgsType()
-                    stopCameraCapturerOnly()
-                    disposeCameraCapturerDelayed(400L)
-                }
-
-                // 3. Tunggu thread native selesai release baru start capturer baru + PC baru
-                Handler(Looper.getMainLooper()).postDelayed({
-                    try {
-                        if (!parentRequestedStream) {
-                            Log.d(TAG, "safeSwitch: parent no longer requesting, abort")
-                            return@postDelayed
-                        }
-                        startCapturerForMode(targetMode)
-                        createNewConnection(withDelay = false)
-                        updateDeviceSource(targetMode)
-                        Log.d(TAG, "safeSwitchCapturerAndPC: switched to ${targetMode.wireName}")
-                    } catch (e: Exception) {
-                        Log.e(TAG, "safeSwitch start capturer failed", e)
-                    } finally {
-                        isSwitching = false
-                    }
-                }, 450L)
-            } catch (e: Exception) {
-                Log.e(TAG, "safeSwitch outer failed", e)
-                isSwitching = false
-            }
+    // ⭐ Track swap — ganti video source tanpa reconnect
+    private fun replaceVideoTrack() {
+        val pc = peerConnection ?: run {
+            Log.e(TAG, "replaceVideoTrack: pc null — abort")
+            return
         }
+        val factory = peerConnectionFactory ?: run {
+            Log.e(TAG, "replaceVideoTrack: factory null — abort")
+            return
+        }
+        val vs = videoSource ?: run {
+            Log.e(TAG, "replaceVideoTrack: videoSource null — abort")
+            return
+        }
+
+        val oldSender = videoSender
+        if (oldSender != null) {
+            try { oldSender.track()?.setEnabled(false) } catch (_: Exception) {}
+            try {
+                pc.removeTrack(oldSender)
+                Log.d(TAG, "Old video track removed")
+            } catch (e: Exception) {
+                Log.e(TAG, "removeTrack failed", e)
+            }
+            try { oldSender.track()?.dispose() } catch (_: Exception) {}
+        }
+        videoSender = null
+
+        factory.createVideoTrack("video0", vs)?.let { track ->
+            track.setEnabled(true)
+            videoSender = pc.addTrack(track, listOf("stream0"))
+            Log.d(TAG, "New video track added: id=${track.id()}")
+        }
+
+        safeCreateOffer()
     }
 
     private fun switchSource(mode: ShareMode) {
-        if (isSwitching) return
-        if (mode == currentMode && videoSource != null && peerConnection != null) return
+        if (mode == currentMode || isSwitching) return
+        isSwitching = true
 
-        parentRequestedStream = true
-        cancelStandbyDispose()
-
-        when (mode) {
-            ShareMode.SCREEN -> {
-                if (screenCapturer != null) {
-                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
-                } else if (screenCaptureIntent != null) {
-                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
+        postMain {
+            try {
+                if (mode == ShareMode.CAMERA_FRONT || mode == ShareMode.CAMERA_BACK) {
+                    if (cameraCapturer != null) disposeCameraCapturer()
+                    startCapturerForMode(mode)
+                    replaceVideoTrack()
+                    updateDeviceSource(mode)
                 } else {
-                    // JANGAN sentuh kamera/PC saat minta izin!
-                    // Biarkan kamera tetap jalan sampai user klik Start.
-                    requestScreenPermission()
+                    disposeCameraCapturer()
+                    if (restoreScreenCapturer()) {
+                        replaceVideoTrack()
+                        updateDeviceSource(ShareMode.SCREEN)
+                    } else {
+                        val intent = Intent(context, ScreenPermissionActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                    }
                 }
-            }
-            ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
-                if (currentMode == mode && cameraCapturer != null && peerConnection == null) {
-                    safeSwitchCapturerAndPC(mode)
-                } else {
-                    safeSwitchCapturerAndPC(mode)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to switch to ${mode.wireName}, fallback to screen", e)
+                try {
+                    disposeCameraCapturer()
+                    if (restoreScreenCapturer()) {
+                        replaceVideoTrack()
+                        updateDeviceSource(ShareMode.SCREEN)
+                    }
+                } catch (e2: Exception) {
+                    Log.e(TAG, "Fallback failed", e2)
                 }
+            } finally {
+                isSwitching = false
             }
         }
     }
@@ -856,8 +689,17 @@ class WebRTCClient(
                                         if (cmdStr.isNotEmpty() && cmdStr != "null") {
                                             hasData = true
                                             when (cmdStr) {
-                                                "stop_stream" -> enterStandby(STANDBY_GRACE_STOP_MS, "stop_stream")
-                                                "screen" -> switchSource(ShareMode.SCREEN)
+                                                "screen" -> {
+                                                    if (screenCapturer == null) {
+                                                        val intent = Intent(
+                                                            context,
+                                                            ScreenPermissionActivity::class.java
+                                                        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                        context.startActivity(intent)
+                                                    } else {
+                                                        switchSource(ShareMode.SCREEN)
+                                                    }
+                                                }
                                                 "mute_audio" -> setAudioEnabled(false)
                                                 "unmute_audio" -> setAudioEnabled(true)
                                                 else -> {
@@ -907,18 +749,25 @@ class WebRTCClient(
     }
 
     private fun createNewConnection(withDelay: Boolean = false) {
-        cancelStandbyDispose()
-        closePeerConnectionSafely()
+        try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
+        answerExecutor = null
+        try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
+        iceExecutor = null
 
-        try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
+        // ⭐ Dispose resource lama sebelum buat PC baru (cegah leak & mic nyangkut)
+        videoSender = null
+        audioSender = null
+        try { audioTrack?.dispose() } catch (_: Exception) {}
+        audioTrack = null
+        try { audioSource?.dispose() } catch (_: Exception) {}
+        audioSource = null
+
+        try { peerConnection?.close() } catch (_: Exception) {}
+        peerConnection = null
 
         val delayMs = if (withDelay) 600L else 0L
         Handler(Looper.getMainLooper()).postDelayed({
             val factory = peerConnectionFactory ?: return@postDelayed
-            if (videoSource == null) {
-                Log.w(TAG, "createNewConnection: videoSource null — abort")
-                return@postDelayed
-            }
 
             val iceServers = listOf(
                 PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
@@ -953,12 +802,15 @@ class WebRTCClient(
                 override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
                 override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
                     Log.d(TAG, "ICE State: $s")
+                    // ⭐ Safety: kalau ICE putus/mati, auto-release mic
                     if (s == PeerConnection.IceConnectionState.FAILED ||
                         s == PeerConnection.IceConnectionState.CLOSED
                     ) {
                         postMain {
-                            if (peerConnection != null) {
-                                enterStandby(STANDBY_GRACE_ICE_MS, "ICE $s")
+                            if (audioEnabled) {
+                                Log.d(TAG, "ICE $s — auto release mic")
+                                audioEnabled = false
+                                try { disableAudioInternal() } catch (_: Exception) {}
                             }
                         }
                     }
@@ -995,9 +847,12 @@ class WebRTCClient(
                     audioSource = newAudioSource
                     audioTrack = newAudioTrack
                     audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
+                    Log.d(TAG, "Audio track added: id=${newAudioTrack.id()}")
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to setup audio track", e)
                 }
+            } else {
+                Log.d(TAG, "Audio disabled — skipping track (enabled=$audioEnabled, autoPaused=$autoPaused)")
             }
 
             createOffer()
@@ -1012,21 +867,32 @@ class WebRTCClient(
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
+
                 val modifiedSdp = try {
                     enhanceOpusInSdp(sdp.description)
-                } catch (e: Exception) { sdp.description }
+                } catch (e: Exception) {
+                    Log.e(TAG, "SDP enhance failed — using original", e)
+                    sdp.description
+                }
+
                 val enhancedSdp = SessionDescription(sdp.type, modifiedSdp)
+
                 peerConnection?.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
                         applyBitrate()
+                        val hasAudio = enhancedSdp.description.contains("m=audio")
+                        val hasVideo = enhancedSdp.description.contains("m=video")
+                        Log.d(TAG, "LOCAL SDP audio=$hasAudio video=$hasVideo")
                         sendSdpOffer(enhancedSdp.description)
                     }
                     override fun onCreateFailure(p0: String?) {}
                     override fun onSetFailure(e: String?) {}
                 }, enhancedSdp)
             }
-            override fun onCreateFailure(e: String?) { Log.e(TAG, "createOffer failed: $e") }
+            override fun onCreateFailure(e: String?) {
+                Log.e(TAG, "createOffer failed: $e")
+            }
             override fun onSetSuccess() {}
             override fun onSetFailure(e: String?) {}
         }, constraints)
@@ -1036,19 +902,35 @@ class WebRTCClient(
         val lines = sdp.split("\r\n").toMutableList()
         val result = mutableListOf<String>()
         var opusPayload = ""
+
         for (line in lines) {
             if (line.startsWith("a=rtpmap:") && line.contains("opus/", ignoreCase = true)) {
                 val parts = line.substringAfter("a=rtpmap:").split(" ")
-                if (parts.isNotEmpty()) opusPayload = parts[0]
+                if (parts.isNotEmpty()) {
+                    opusPayload = parts[0]
+                    Log.d(TAG, "Found Opus payload type: $opusPayload")
+                }
                 break
             }
         }
-        if (opusPayload.isEmpty()) return sdp
+
+        if (opusPayload.isEmpty()) {
+            Log.w(TAG, "Opus payload type not found in SDP")
+            return sdp
+        }
+
         val fmtpPrefix = "a=fmtp:$opusPayload "
         val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=64000;stereo=0;usedtx=0"
+
         for (line in lines) {
-            if (line.startsWith(fmtpPrefix)) result.add(newFmtp) else result.add(line)
+            if (line.startsWith(fmtpPrefix)) {
+                result.add(newFmtp)
+                Log.d(TAG, "Replaced Opus fmtp: $newFmtp")
+            } else {
+                result.add(line)
+            }
         }
+
         return result.joinToString("\r\n")
     }
 
@@ -1063,6 +945,7 @@ class WebRTCClient(
                 params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
                 videoSender?.setParameters(params)
             }
+
             val ap = audioSender?.parameters
             if (ap != null && !ap.encodings.isNullOrEmpty()) {
                 ap.encodings.forEach { enc ->
@@ -1070,8 +953,11 @@ class WebRTCClient(
                     enc.minBitrateBps = 32_000
                 }
                 audioSender?.setParameters(ap)
+                Log.d(TAG, "Audio bitrate set: 64kbps")
             }
-        } catch (e: Exception) { Log.e(TAG, "applyBitrate error", e) }
+        } catch (e: Exception) {
+            Log.e(TAG, "applyBitrate error", e)
+        }
     }
 
     private fun startResetPolling() {
@@ -1086,7 +972,9 @@ class WebRTCClient(
                         override fun onResponse(call: Call, response: Response) {
                             response.use { resp ->
                                 if (resp.isSuccessful && (resp.body?.string()?.contains("true") == true)) {
-                                    if (!executor.isShutdown) handleWakeRequest()
+                                    if (!executor.isShutdown) {
+                                        postMain { createNewConnection(withDelay = false) }
+                                    }
                                 }
                             }
                         }
@@ -1139,6 +1027,7 @@ class WebRTCClient(
     private fun startPollingAnswer() {
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
         answerExecutor = null
+
         val exec = Executors.newSingleThreadScheduledExecutor()
         answerExecutor = exec
         scheduleAnswerPoll(exec, 0)
@@ -1173,7 +1062,9 @@ class WebRTCClient(
                                             peerConnection?.setRemoteDescription(object : SdpObserver {
                                                 override fun onCreateSuccess(p0: SessionDescription?) {}
                                                 override fun onCreateFailure(p0: String?) {}
-                                                override fun onSetSuccess() {}
+                                                override fun onSetSuccess() {
+                                                    Log.d(TAG, "Remote description set (answer)")
+                                                }
                                                 override fun onSetFailure(e: String?) {
                                                     Log.e(TAG, "setRemoteDescription failed: $e")
                                                 }
@@ -1182,8 +1073,11 @@ class WebRTCClient(
                                     } catch (_: Exception) {}
                                 }
                             }
-                            if (hasData) exec.shutdown()
-                            else if (!exec.isShutdown) scheduleAnswerPoll(exec, 0)
+                            if (hasData) {
+                                exec.shutdown()
+                            } else if (!exec.isShutdown) {
+                                scheduleAnswerPoll(exec, 0)
+                            }
                         }
                     })
                 }
@@ -1241,6 +1135,5 @@ class WebRTCClient(
 
     companion object {
         private val JSON_MEDIA = "application/json".toMediaType()
-        @Volatile private var factoryInitialized = false
     }
 }
