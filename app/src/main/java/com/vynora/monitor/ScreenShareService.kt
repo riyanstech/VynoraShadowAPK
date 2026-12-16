@@ -76,6 +76,20 @@ class ScreenShareService : Service() {
                 currentDeviceId = p.getString("device_id", null)
             }
 
+            if (currentDeviceId == null) {
+                Log.e(TAG, "No device_id — stopping service")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            val dropProjection = intent?.getBooleanExtra("DROP_PROJECTION", false) ?: false
+            val screenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent?.getParcelableExtra("DATA", Intent::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent?.getParcelableExtra("DATA")
+            }
+
             val hasCameraPerm = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CAMERA
             ) == PackageManager.PERMISSION_GRANTED
@@ -83,31 +97,28 @@ class ScreenShareService : Service() {
                 this, Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
-            // SELALU dataSync + camera + microphone. TIDAK PERNAH mediaProjection di service ini.
+            val wantProjection = screenIntent != null && !dropProjection
+
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
                 if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (wantProjection) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
                 t
-            } else {
-                0
-            }
+            } else 0
 
-            Log.d(TAG, "Starting Core FGS type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
+            Log.d(TAG, "FGS type=$fgsType wantProjection=$wantProjection dropProjection=$dropProjection")
 
-            var fgsStarted = false
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
-                fgsStarted = true
                 if (fgsType != 0) p.edit().putInt("fgs_type", fgsType).apply()
             } catch (e: Exception) {
-                Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
+                Log.e(TAG, "startForeground type=$fgsType failed: ${e.message}")
                 try {
-                    // Fallback aman: dataSync saja
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         startForeground(
                             NOTIFICATION_ID,
@@ -117,17 +128,11 @@ class ScreenShareService : Service() {
                     } else {
                         startForeground(NOTIFICATION_ID, notification)
                     }
-                    fgsStarted = true
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
                     stopSelf()
                     return START_NOT_STICKY
                 }
-            }
-
-            if (!fgsStarted || currentDeviceId == null) {
-                stopSelf()
-                return START_NOT_STICKY
             }
 
             p.edit().putBoolean("service_running", true).apply()
@@ -138,27 +143,21 @@ class ScreenShareService : Service() {
                 startCommandPolling()
             }
 
+            if (dropProjection) {
+                Log.d(TAG, "DROP_PROJECTION flag processed")
+                return START_STICKY
+            }
+
             if (webRTCClient == null) {
-                Log.d(TAG, "Creating WebRTCClient for CoreService")
-                val client = WebRTCClient(this, currentDeviceId!!, null)
+                Log.d(TAG, "Creating WebRTCClient (screen=${screenIntent != null})")
+                val client = WebRTCClient(this, currentDeviceId!!, screenIntent)
                 webRTCClient = client
                 activeClient = client
-
-                val pending = pendingScreenIntent
-                if (pending != null) {
-                    pendingScreenIntent = null
-                    Log.d(TAG, "Applying pendingScreenIntent")
-                    client.startStreaming(pending)
-                } else {
-                    client.startStreaming(null)
-                }
+                client.startStreaming(screenIntent)
             } else {
-                // Jika service di-start ulang saat client sudah ada
-                val pending = pendingScreenIntent
-                if (pending != null) {
-                    pendingScreenIntent = null
-                    Log.d(TAG, "Applying pendingScreenIntent to existing client")
-                    webRTCClient?.updateScreenIntent(pending)
+                if (screenIntent != null) {
+                    Log.d(TAG, "Updating existing WebRTCClient with screenIntent")
+                    webRTCClient?.updateScreenIntent(screenIntent)
                 }
             }
         } catch (e: Exception) {
@@ -246,7 +245,7 @@ class ScreenShareService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Vynora Active")
-            .setContentText("Device is online and ready")
+            .setContentText("Device is under Vynora protection")
             .setSmallIcon(R.drawable.ic_shield)
             .setOngoing(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -319,13 +318,11 @@ class ScreenShareService : Service() {
                 .apply()
         } catch (_: Exception) {}
 
-        try { stopService(Intent(this, ScreenProjectionService::class.java)) } catch (_: Exception) {}
         try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
         try { commandExecutor.shutdownNow() } catch (_: Exception) {}
         try { webRTCClient?.close() } catch (_: Exception) {}
         webRTCClient = null
         activeClient = null
-        pendingScreenIntent = null
 
         super.onDestroy()
     }
@@ -339,6 +336,5 @@ class ScreenShareService : Service() {
         private val JSON_MEDIA = "application/json".toMediaType()
 
         @Volatile var activeClient: WebRTCClient? = null
-        @Volatile var pendingScreenIntent: Intent? = null
     }
 }
