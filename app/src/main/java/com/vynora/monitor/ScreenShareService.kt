@@ -122,22 +122,29 @@ class ScreenShareService : Service() {
                     fgsStarted = true
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
+                    p.edit().putBoolean("switching_to_screen", false).apply()
                     stopSelf()
                     return START_NOT_STICKY
                 }
             }
 
             if (!fgsStarted) {
+                p.edit().putBoolean("switching_to_screen", false).apply()
                 stopSelf()
                 return START_NOT_STICKY
             }
 
             if (currentDeviceId == null) {
+                p.edit().putBoolean("switching_to_screen", false).apply()
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            p.edit().putBoolean("service_running", true).apply()
+            // Restart selesai — hapus flag switching
+            p.edit()
+                .putBoolean("switching_to_screen", false)
+                .putBoolean("service_running", true)
+                .apply()
 
             if (!heartbeatStarted) {
                 updateStatus("online")
@@ -163,6 +170,7 @@ class ScreenShareService : Service() {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
+            try { prefs().edit().putBoolean("switching_to_screen", false).apply() } catch (_: Exception) {}
         }
 
         return START_STICKY
@@ -309,7 +317,10 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
-        updateStatus("offline")
+        val switching = try { prefs().getBoolean("switching_to_screen", false) } catch (_: Exception) { false }
+        if (!switching) {
+            updateStatus("offline")
+        }
         heartbeatStarted = false
 
         try {
