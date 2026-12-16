@@ -76,13 +76,6 @@ class ScreenShareService : Service() {
                 currentDeviceId = p.getString("device_id", null)
             }
 
-            if (currentDeviceId == null) {
-                Log.e(TAG, "No device_id — stopping service")
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            val dropProjection = intent?.getBooleanExtra("DROP_PROJECTION", false) ?: false
             val screenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 intent?.getParcelableExtra("DATA", Intent::class.java)
             } else {
@@ -97,42 +90,55 @@ class ScreenShareService : Service() {
                 this, Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
-            val wantProjection = screenIntent != null && !dropProjection
-
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                if (wantProjection) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                t
+                if (screenIntent != null) {
+                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                    if (hasCameraPerm) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    }
+                    if (hasMicPerm) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    }
+                    t
+                } else {
+                    val saved = p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                    if (hasMicPerm) saved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else saved
+                }
             } else 0
 
-            Log.d(TAG, "FGS type=$fgsType wantProjection=$wantProjection dropProjection=$dropProjection")
+            Log.d(TAG, "Starting FGS with type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
 
+            var fgsStarted = false
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(NOTIFICATION_ID, notification, fgsType)
                 } else {
                     startForeground(NOTIFICATION_ID, notification)
                 }
-                if (fgsType != 0) p.edit().putInt("fgs_type", fgsType).apply()
+                fgsStarted = true
+                if (fgsType != 0) {
+                    p.edit().putInt("fgs_type", fgsType).apply()
+                }
             } catch (e: Exception) {
-                Log.e(TAG, "startForeground type=$fgsType failed: ${e.message}")
+                Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification)
-                    }
+                    startForeground(NOTIFICATION_ID, notification)
+                    fgsStarted = true
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
                     stopSelf()
                     return START_NOT_STICKY
                 }
+            }
+
+            if (!fgsStarted) {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            if (currentDeviceId == null) {
+                stopSelf()
+                return START_NOT_STICKY
             }
 
             p.edit().putBoolean("service_running", true).apply()
@@ -143,22 +149,10 @@ class ScreenShareService : Service() {
                 startCommandPolling()
             }
 
-            if (dropProjection) {
-                Log.d(TAG, "DROP_PROJECTION flag processed")
-                return START_STICKY
-            }
-
-            if (webRTCClient == null) {
-                Log.d(TAG, "Creating WebRTCClient (screen=${screenIntent != null})")
-                val client = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                webRTCClient = client
-                activeClient = client
-                client.startStreaming(screenIntent)
-            } else {
-                if (screenIntent != null) {
-                    Log.d(TAG, "Updating existing WebRTCClient with screenIntent")
-                    webRTCClient?.updateScreenIntent(screenIntent)
-                }
+            if (screenIntent != null) {
+                try { webRTCClient?.close() } catch (_: Exception) {}
+                webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
+                webRTCClient?.startStreaming(screenIntent)
             }
         } catch (e: Exception) {
             Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
@@ -322,7 +316,6 @@ class ScreenShareService : Service() {
         try { commandExecutor.shutdownNow() } catch (_: Exception) {}
         try { webRTCClient?.close() } catch (_: Exception) {}
         webRTCClient = null
-        activeClient = null
 
         super.onDestroy()
     }
@@ -334,7 +327,5 @@ class ScreenShareService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val TAG = "VYNORA_SERVICE"
         private val JSON_MEDIA = "application/json".toMediaType()
-
-        @Volatile var activeClient: WebRTCClient? = null
     }
 }
