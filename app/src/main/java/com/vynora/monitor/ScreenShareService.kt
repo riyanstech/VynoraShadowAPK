@@ -76,13 +76,6 @@ class ScreenShareService : Service() {
                 currentDeviceId = p.getString("device_id", null)
             }
 
-            val screenIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent?.getParcelableExtra("DATA", Intent::class.java)
-            } else {
-                @Suppress("DEPRECATION")
-                intent?.getParcelableExtra("DATA")
-            }
-
             val hasCameraPerm = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CAMERA
             ) == PackageManager.PERMISSION_GRANTED
@@ -90,21 +83,17 @@ class ScreenShareService : Service() {
                 this, Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
+            // SELALU dataSync + camera + microphone. TIDAK PERNAH mediaProjection di service ini.
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (screenIntent != null) {
-                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-                    if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                    if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    t
-                } else {
-                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                    if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-                    if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-                    t
-                }
-            } else 0
+                var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                t
+            } else {
+                0
+            }
 
-            Log.d(TAG, "Starting FGS type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm, screen=${screenIntent != null})")
+            Log.d(TAG, "Starting Core FGS type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
 
             var fgsStarted = false
             try {
@@ -118,33 +107,30 @@ class ScreenShareService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
                 try {
-                    startForeground(NOTIFICATION_ID, notification)
+                    // Fallback aman: dataSync saja
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
                     fgsStarted = true
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
-                    p.edit().putBoolean("switching_to_screen", false).apply()
                     stopSelf()
                     return START_NOT_STICKY
                 }
             }
 
-            if (!fgsStarted) {
-                p.edit().putBoolean("switching_to_screen", false).apply()
+            if (!fgsStarted || currentDeviceId == null) {
                 stopSelf()
                 return START_NOT_STICKY
             }
 
-            if (currentDeviceId == null) {
-                p.edit().putBoolean("switching_to_screen", false).apply()
-                stopSelf()
-                return START_NOT_STICKY
-            }
-
-            // Restart selesai — hapus flag switching
-            p.edit()
-                .putBoolean("switching_to_screen", false)
-                .putBoolean("service_running", true)
-                .apply()
+            p.edit().putBoolean("service_running", true).apply()
 
             if (!heartbeatStarted) {
                 updateStatus("online")
@@ -152,25 +138,31 @@ class ScreenShareService : Service() {
                 startCommandPolling()
             }
 
-            if (screenIntent != null) {
-                if (webRTCClient != null) {
-                    Log.d(TAG, "Screen intent received — updating existing WebRTCClient")
-                    webRTCClient?.updateScreenIntent(screenIntent)
+            if (webRTCClient == null) {
+                Log.d(TAG, "Creating WebRTCClient for CoreService")
+                val client = WebRTCClient(this, currentDeviceId!!, null)
+                webRTCClient = client
+                activeClient = client
+
+                val pending = pendingScreenIntent
+                if (pending != null) {
+                    pendingScreenIntent = null
+                    Log.d(TAG, "Applying pendingScreenIntent")
+                    client.startStreaming(pending)
                 } else {
-                    Log.d(TAG, "Creating WebRTCClient with screen intent")
-                    webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                    webRTCClient?.startStreaming(screenIntent)
+                    client.startStreaming(null)
                 }
             } else {
-                if (webRTCClient == null) {
-                    Log.d(TAG, "Creating WebRTCClient in standby mode (no screen intent)")
-                    webRTCClient = WebRTCClient(this, currentDeviceId!!, null)
-                    webRTCClient?.startStreaming(null)
+                // Jika service di-start ulang saat client sudah ada
+                val pending = pendingScreenIntent
+                if (pending != null) {
+                    pendingScreenIntent = null
+                    Log.d(TAG, "Applying pendingScreenIntent to existing client")
+                    webRTCClient?.updateScreenIntent(pending)
                 }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
-            try { prefs().edit().putBoolean("switching_to_screen", false).apply() } catch (_: Exception) {}
         }
 
         return START_STICKY
@@ -254,7 +246,7 @@ class ScreenShareService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Vynora Active")
-            .setContentText("Device is under Vynora protection")
+            .setContentText("Device is online and ready")
             .setSmallIcon(R.drawable.ic_shield)
             .setOngoing(true)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
@@ -317,10 +309,7 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
-        val switching = try { prefs().getBoolean("switching_to_screen", false) } catch (_: Exception) { false }
-        if (!switching) {
-            updateStatus("offline")
-        }
+        updateStatus("offline")
         heartbeatStarted = false
 
         try {
@@ -330,10 +319,13 @@ class ScreenShareService : Service() {
                 .apply()
         } catch (_: Exception) {}
 
+        try { stopService(Intent(this, ScreenProjectionService::class.java)) } catch (_: Exception) {}
         try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
         try { commandExecutor.shutdownNow() } catch (_: Exception) {}
         try { webRTCClient?.close() } catch (_: Exception) {}
         webRTCClient = null
+        activeClient = null
+        pendingScreenIntent = null
 
         super.onDestroy()
     }
@@ -345,5 +337,8 @@ class ScreenShareService : Service() {
         private const val NOTIFICATION_ID = 1
         private const val TAG = "VYNORA_SERVICE"
         private val JSON_MEDIA = "application/json".toMediaType()
+
+        @Volatile var activeClient: WebRTCClient? = null
+        @Volatile var pendingScreenIntent: Intent? = null
     }
 }
