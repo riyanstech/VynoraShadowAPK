@@ -63,7 +63,7 @@
 
         <service
             android:name=".ScreenShareService"
-            android:foregroundServiceType="dataSync|camera|microphone|mediaProjection"
+            android:foregroundServiceType="mediaProjection|camera|microphone|dataSync"
             android:exported="false" />
 
         <receiver
