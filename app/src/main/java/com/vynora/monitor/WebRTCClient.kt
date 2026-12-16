@@ -128,11 +128,13 @@ class WebRTCClient(
                 // 48000 Hz: HD voice, WebRTC optimal.
                 // Low latency: kurangi delay.
                 // Hardware AEC/NS: fallback otomatis ke software jika tidak ada.
+                //
+                // ⚠️ setAudioBuffers() TIDAK ADA di Builder — buffer size
+                //    dikelola internal oleh WebRtcAudioRecord/WebRtcAudioTrack.
                 val adm = try {
                     JavaAudioDeviceModule.builder(context)
                         .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                         .setSampleRate(48000)
-                        .setAudioBuffers(256, 4)
                         .setUseHardwareAcousticEchoCanceler(true)
                         .setUseHardwareNoiseSuppressor(true)
                         .setUseLowLatency(true)
@@ -600,11 +602,6 @@ class WebRTCClient(
             }
 
             try {
-                // ==========================================
-                // AUDIO CONSTRAINTS — MAX CLEAN AUDIO
-                // ==========================================
-                // Semua constraint ini aktifkan processing internal WebRTC
-                // + cooperative dengan hardware DSP.
                 val audioConstraints = MediaConstraints().apply {
                     mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
                     mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation2", "true"))
@@ -640,15 +637,6 @@ class WebRTCClient(
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
 
-                // ==========================================
-                // SDP MANIPULATION — BOOST OPUS FOR CLEAN VOICE
-                // ==========================================
-                // Tambahkan parameter Opus di SDP untuk:
-                // - stereo=0 (mono, hemat bitrate untuk voice)
-                // - sprop-stereo=0
-                // - maxaveragebitrate=32000 (voice quality)
-                // - useinbandfec=1 (error correction untuk jaringan jelek)
-                // - usedtx=0 (jangan matikan frame saat silence — hindari "cut off")
                 val modifiedSdp = try {
                     enhanceOpusInSdp(sdp.description)
                 } catch (e: Exception) {
@@ -679,20 +667,13 @@ class WebRTCClient(
         }, constraints)
     }
 
-    /**
-     * Enhance Opus fmtp line in SDP untuk voice quality maksimal.
-     * Contoh input:  a=fmtp:111 minptime=10;useinbandfec=1
-     * Contoh output: a=fmtp:111 minptime=10;useinbandfec=1;maxaveragebitrate=32000;stereo=0;sprop-stereo=0;usedtx=0
-     */
     private fun enhanceOpusInSdp(sdp: String): String {
         val lines = sdp.split("\r\n").toMutableList()
         val result = mutableListOf<String>()
         var opusPayload = ""
 
-        // Cari payload type untuk Opus
         for (line in lines) {
             if (line.startsWith("a=rtpmap:") && line.contains("opus/", ignoreCase = true)) {
-                // a=rtpmap:111 opus/48000/2
                 val parts = line.substringAfter("a=rtpmap:").split(" ")
                 if (parts.isNotEmpty()) {
                     opusPayload = parts[0]
@@ -724,7 +705,6 @@ class WebRTCClient(
 
     private fun applyBitrate() {
         try {
-            // Video bitrate
             val params = videoSender?.parameters
             if (params != null && !params.encodings.isNullOrEmpty()) {
                 params.encodings.forEach { enc ->
@@ -735,7 +715,6 @@ class WebRTCClient(
                 videoSender?.setParameters(params)
             }
 
-            // Audio bitrate — 32kbps untuk voice clean
             val ap = audioSender?.parameters
             if (ap != null && !ap.encodings.isNullOrEmpty()) {
                 ap.encodings.forEach { enc ->
