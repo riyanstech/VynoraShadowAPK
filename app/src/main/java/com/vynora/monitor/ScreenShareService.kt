@@ -319,4 +319,51 @@ class ScreenShareService : Service() {
         val body = json.toString().toRequestBody(JSON_MEDIA)
 
         statusClient.newCall(
-            Request.Builder().url("
+            Request.Builder().url("$API_BASE/api/devices/status").post(body).build()
+        ).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {}
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Vynora Service",
+                NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        updateStatus("offline")
+        heartbeatStarted = false
+
+        try {
+            prefs().edit()
+                .putBoolean("service_running", false)
+                .remove("fgs_type")
+                .apply()
+        } catch (_: Exception) {}
+
+        try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
+        try { commandExecutor.shutdownNow() } catch (_: Exception) {}
+        try { webRTCClient?.close() } catch (_: Exception) {}
+        webRTCClient = null
+
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CHANNEL_ID = "VynoraChannel"
+        private const val NOTIFICATION_ID = 1
+        private const val TAG = "VYNORA_SERVICE"
+        private val JSON_MEDIA = "application/json".toMediaType()
+    }
+}
