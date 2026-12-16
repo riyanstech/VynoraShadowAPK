@@ -298,4 +298,234 @@ class MainActivity : AppCompatActivity() {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
         } catch (e: Exception) {
-            Log.e("MainActivity", "Failed to launch screen capture",
+            Log.e("MainActivity", "Failed to launch screen capture", e)
+            Toast.makeText(
+                this,
+                "Failed to start screen sharing: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private fun updateUIState(state: String) {
+        runOnUiThread {
+            when (state) {
+                "unpaired" -> {
+                    cardStatus.setCardBackgroundColor(ContextCompat.getColor(this, R.color.status_red_bg))
+                    cardStatus.strokeColor = ContextCompat.getColor(this, R.color.neon_red)
+                    imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_red))
+                    tvStatusTitle.text = "Not Connected"
+                    tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.neon_red))
+                    tvStatusDesc.text = "Scan the QR code from Telegram to begin"
+                    tvStatusPill.visibility = View.GONE
+                    btnStartScreenShare.isEnabled = false
+                }
+                "paired" -> {
+                    cardStatus.setCardBackgroundColor(ContextCompat.getColor(this, R.color.status_blue_bg))
+                    cardStatus.strokeColor = ContextCompat.getColor(this, R.color.neon_blue)
+                    imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_blue))
+                    tvStatusTitle.text = "Ready"
+                    tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
+                    tvStatusDesc.text = "Device online. Camera + shell commands ready. Tap 'Start Screen Sharing' for screen stream."
+                    tvStatusPill.visibility = View.GONE
+                    btnStartScreenShare.isEnabled = true
+                }
+                "active" -> {
+                    cardStatus.setCardBackgroundColor(ContextCompat.getColor(this, R.color.status_green_bg))
+                    cardStatus.strokeColor = ContextCompat.getColor(this, R.color.neon_green)
+                    imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_green))
+                    tvStatusTitle.text = "Monitoring Active"
+                    tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
+                    tvStatusDesc.text = "Screen and audio are being shared with the parent device"
+                    tvStatusPill.visibility = View.VISIBLE
+                    tvStatusPill.text = "● Online"
+                    btnStartScreenShare.isEnabled = false
+                }
+            }
+        }
+    }
+
+    private fun handleScanResult(url: String) {
+        try {
+            val token = Uri.parse(url).getQueryParameter("token")
+            if (token.isNullOrBlank()) {
+                Toast.makeText(this, "QR code does not contain a token", Toast.LENGTH_LONG).show()
+                return
+            }
+            tvStatusTitle.text = "Connecting..."
+            tvStatusDesc.text = "Validating pairing token..."
+            pairWithServer(token)
+        } catch (e: Exception) {
+            Toast.makeText(this, "Invalid QR code format", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun extractToken(rawInput: String): String? {
+        val input = rawInput.trim()
+        if (input.isEmpty()) return null
+        val tokenPattern = Regex("""[?&]token=([A-Za-z0-9_-]+)""", RegexOption.IGNORE_CASE)
+        tokenPattern.find(input)?.let { match -> return match.groupValues[1] }
+        val hasWhitespace = input.any { it.isWhitespace() }
+        if (!hasWhitespace && input.matches(Regex("""[A-Za-z0-9_-]+"""))) {
+            return input
+        }
+        return null
+    }
+
+    private fun handleManualCode(rawInput: String) {
+        if (rawInput.isBlank()) {
+            Toast.makeText(
+                this,
+                "Please paste the link or enter the code first",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val token = extractToken(rawInput)
+        if (token.isNullOrBlank()) {
+            Toast.makeText(
+                this,
+                "Unrecognized format. Paste the full link from Telegram or the 8-character code.",
+                Toast.LENGTH_LONG
+            ).show()
+            return
+        }
+        tvStatusTitle.text = "Connecting..."
+        tvStatusDesc.text = "Validating pairing code..."
+        btnManualConnect.isEnabled = false
+        pairWithServer(token)
+    }
+
+    private fun getDeviceDisplayName(): String {
+        val settingsName = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+            } else null
+        } catch (_: Exception) { null }
+
+        val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+
+        if (!settingsName.isNullOrBlank()) {
+            val trimmed = settingsName.trim()
+            if (!trimmed.lowercase().contains(manufacturer.lowercase())) {
+                return "$manufacturer $trimmed"
+            }
+            return trimmed
+        }
+        return "$manufacturer ${Build.MODEL}"
+    }
+
+    private fun pairWithServer(token: String) {
+        val deviceDisplayName = getDeviceDisplayName()
+        val json = JSONObject().apply {
+            put("name", deviceDisplayName)
+            put("browser", "Native App (${Build.MODEL})")
+        }
+        val body = json.toString().toRequestBody(JSON_MEDIA)
+        val request = Request.Builder()
+            .url("$API_BASE/api/pair/confirm?token=$token")
+            .post(body)
+            .build()
+
+        httpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Failed to connect to server", Toast.LENGTH_SHORT).show()
+                    btnManualConnect.isEnabled = true
+                    updateUIState(if (deviceId != null) "paired" else "unpaired")
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    if (resp.isSuccessful) {
+                        val bodyStr = resp.body?.string()
+                        if (bodyStr.isNullOrBlank()) {
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, "Empty server response", Toast.LENGTH_SHORT).show()
+                                btnManualConnect.isEnabled = true
+                                updateUIState(if (deviceId != null) "paired" else "unpaired")
+                            }
+                            return
+                        }
+                        try {
+                            deviceId = JSONObject(bodyStr).getString("device_id")
+                            getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
+                                .edit()
+                                .putString("device_id", deviceId)
+                                .apply()
+
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, "Pairing successful", Toast.LENGTH_SHORT).show()
+                                etManualCode.text?.clear()
+                                btnManualConnect.isEnabled = true
+                                updateUIState("paired")
+                                autoStartScreenShareAfterPairing()
+                            }
+                        } catch (e: Exception) {
+                            runOnUiThread {
+                                Toast.makeText(this@MainActivity, "Invalid response", Toast.LENGTH_SHORT).show()
+                                btnManualConnect.isEnabled = true
+                                updateUIState(if (deviceId != null) "paired" else "unpaired")
+                            }
+                        }
+                    } else {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Invalid or expired code (>10 minutes)",
+                                Toast.LENGTH_LONG
+                            ).show()
+                            btnManualConnect.isEnabled = true
+                            updateUIState(if (deviceId != null) "paired" else "unpaired")
+                        }
+                    }
+                }
+            }
+        })
+    }
+
+    private fun autoStartScreenShareAfterPairing() {
+        // Step 1: SELALU start base service → device langsung ONLINE
+        startBaseService()
+
+        // Step 2: Request permissions kalau belum lengkap
+        if (!hasCameraPermission() || !hasMicPermission()) {
+            pendingScreenCaptureAfterPermission = true
+            requestAllPermissions()
+            return
+        }
+
+        // Step 3: Coba minta screen share (opsional — user boleh tolak)
+        launchScreenCapture()
+    }
+
+    private fun startBaseService() {
+        if (deviceId == null) {
+            Log.w("MainActivity", "startBaseService: deviceId null, abort")
+            return
+        }
+        val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
+            putExtra("DEVICE_ID", deviceId)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            Log.d("MainActivity", "Base service started")
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to start base service: ${e.message}", e)
+            Toast.makeText(
+                this,
+                "Failed to start monitoring service: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    companion object {
+        private val JSON_MEDIA = "application/json".toMediaType()
+    }
+}
