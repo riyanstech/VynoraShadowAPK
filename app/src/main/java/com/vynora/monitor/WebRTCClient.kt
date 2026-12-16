@@ -100,16 +100,10 @@ class WebRTCClient(
     private var audioTrack: AudioTrack? = null
     private var audioSender: RtpSender? = null
 
-    /** Parent's mute state (via signaling command). */
     @Volatile private var audioEnabled: Boolean = true
-
-    /** Auto-pause state (when another app is recording). */
     @Volatile private var autoPaused: Boolean = false
-
-    /** True if we're currently doing a mute/unmute cycle. */
     @Volatile private var isAudioTransitioning: Boolean = false
 
-    /** Auto-detect (Android 10+). */
     private var audioManager: AudioManager? = null
     private var recordingCallback: AudioManager.AudioRecordingCallback? = null
 
@@ -200,7 +194,7 @@ class WebRTCClient(
     }
 
     // ==========================================
-    // AUDIO MUTE / UNMUTE — FULL RELEASE
+    // AUDIO MUTE / UNMUTE
     // ==========================================
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
@@ -210,11 +204,8 @@ class WebRTCClient(
         postMain {
             try {
                 if (enabled) {
-                    if (!autoPaused) {
-                        enableAudioInternal()
-                    } else {
-                        Log.d(TAG, "Skipping enableAudio — autoPaused by other app")
-                    }
+                    if (!autoPaused) enableAudioInternal()
+                    else Log.d(TAG, "Skipping enableAudio — autoPaused by other app")
                 } else {
                     disableAudioInternal()
                 }
@@ -227,14 +218,8 @@ class WebRTCClient(
     fun isAudioEnabled(): Boolean = audioEnabled
 
     private fun disableAudioInternal() {
-        if (isAudioTransitioning) {
-            Log.d(TAG, "disableAudio: skipped (transitioning)")
-            return
-        }
-        if (audioSource == null && audioTrack == null && audioSender == null) {
-            Log.d(TAG, "disableAudio: already disabled")
-            return
-        }
+        if (isAudioTransitioning) return
+        if (audioSource == null && audioTrack == null && audioSender == null) return
 
         isAudioTransitioning = true
         try {
@@ -259,7 +244,6 @@ class WebRTCClient(
             audioSource = null
 
             Log.d(TAG, "Audio disabled — mic released")
-
             createOffer()
         } finally {
             isAudioTransitioning = false
@@ -267,14 +251,8 @@ class WebRTCClient(
     }
 
     private fun enableAudioInternal() {
-        if (isAudioTransitioning) {
-            Log.d(TAG, "enableAudio: skipped (transitioning)")
-            return
-        }
-        if (audioSource != null || audioTrack != null || audioSender != null) {
-            Log.d(TAG, "enableAudio: already enabled")
-            return
-        }
+        if (isAudioTransitioning) return
+        if (audioSource != null || audioTrack != null || audioSender != null) return
 
         val factory = peerConnectionFactory
         val pc = peerConnection
@@ -302,7 +280,6 @@ class WebRTCClient(
 
             audioSender = pc.addTrack(newTrack, listOf("stream0"))
             Log.d(TAG, "Audio track recreated and added: id=${newTrack.id()}")
-
             createOffer()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reacquire audio", e)
@@ -332,7 +309,7 @@ class WebRTCClient(
                 override fun onRecordingConfigChanged(
                     configs: MutableList<AudioRecordingConfiguration>?
                 ) {
-                    // ===== FIX: use reflection to read clientPackageName =====
+                    // ⭐ FIX: reflection agar compile di compileSdk berapapun
                     val hasOther = configs?.any { cfg ->
                         val pkg = readClientPackageName(cfg)
                         pkg != null &&
@@ -351,10 +328,7 @@ class WebRTCClient(
         }
     }
 
-    /**
-     * Safe getter for AudioRecordingConfiguration.getClientPackageName().
-     * Uses reflection so it compiles regardless of compileSdk version.
-     */
+    /** Safe getter untuk AudioRecordingConfiguration.getClientPackageName(). */
     private fun readClientPackageName(cfg: AudioRecordingConfiguration): String? {
         return try {
             cfg.javaClass.getMethod("getClientPackageName").invoke(cfg) as? String
@@ -362,7 +336,6 @@ class WebRTCClient(
             null
         }
     }
-    // ===== END FIX =====
 
     private fun stopAutoAudioReleaseDetection() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && recordingCallback != null) {
@@ -384,9 +357,7 @@ class WebRTCClient(
         } else if (!otherAppRecording && autoPaused) {
             Log.d(TAG, "Auto-resume: other app stopped — reacquiring mic")
             autoPaused = false
-            if (audioEnabled) {
-                postMain { enableAudioInternal() }
-            }
+            if (audioEnabled) postMain { enableAudioInternal() }
         }
     }
 
@@ -585,6 +556,45 @@ class WebRTCClient(
         return true
     }
 
+    // ==========================================
+    // ⭐ FIX: TRACK SWAP — ganti source tanpa reconnect
+    // ==========================================
+    private fun replaceVideoTrack() {
+        val pc = peerConnection ?: run {
+            Log.e(TAG, "replaceVideoTrack: pc null — abort")
+            return
+        }
+        val factory = peerConnectionFactory ?: run {
+            Log.e(TAG, "replaceVideoTrack: factory null — abort")
+            return
+        }
+        val vs = videoSource ?: run {
+            Log.e(TAG, "replaceVideoTrack: videoSource null — abort")
+            return
+        }
+
+        val oldSender = videoSender
+        if (oldSender != null) {
+            try { oldSender.track()?.setEnabled(false) } catch (_: Exception) {}
+            try {
+                pc.removeTrack(oldSender)
+                Log.d(TAG, "Old video track removed")
+            } catch (e: Exception) {
+                Log.e(TAG, "removeTrack failed", e)
+            }
+        }
+        videoSender = null
+
+        factory.createVideoTrack("video0", vs)?.let { track ->
+            track.setEnabled(true)
+            videoSender = pc.addTrack(track, listOf("stream0"))
+            Log.d(TAG, "New video track added: id=${track.id()}")
+        }
+
+        // Renegotiate — parent akan terima offer baru via renegotiation poll
+        createOffer()
+    }
+
     private fun switchSource(mode: ShareMode) {
         if (mode == currentMode || isSwitching) return
         isSwitching = true
@@ -592,41 +602,37 @@ class WebRTCClient(
         postMain {
             try {
                 if (mode == ShareMode.CAMERA_FRONT || mode == ShareMode.CAMERA_BACK) {
-                    if (currentMode == ShareMode.SCREEN) {
-                        videoCapturer = null
-                        videoSource = null
-                        surfaceTextureHelper = null
-                    } else {
+                    // Dispose old camera (jika ada). Screen capturer tetap hidup.
+                    if (cameraCapturer != null) {
                         disposeCameraCapturer()
                     }
                     startCapturerForMode(mode)
-                    createNewConnection(withDelay = false)
+                    replaceVideoTrack()
                     updateDeviceSource(mode)
-                    isSwitching = false
                 } else {
+                    // Screen
                     disposeCameraCapturer()
-
                     if (restoreScreenCapturer()) {
-                        createNewConnection(withDelay = false)
+                        replaceVideoTrack()
                         updateDeviceSource(ShareMode.SCREEN)
                     } else {
                         val intent = Intent(context, ScreenPermissionActivity::class.java)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
                     }
-                    isSwitching = false
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to switch to ${mode.wireName}, fallback to screen", e)
                 try {
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
-                        createNewConnection(withDelay = false)
+                        replaceVideoTrack()
                         updateDeviceSource(ShareMode.SCREEN)
                     }
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback failed", e2)
                 }
+            } finally {
                 isSwitching = false
             }
         }
@@ -726,8 +732,9 @@ class WebRTCClient(
         try { peerConnection?.close() } catch (_: Exception) {}
         peerConnection = null
 
-        try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
-        try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
+        // ⭐ FIX: JANGAN evict connection pool — biarkan TCP/TLS hangat
+        // try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
+        // try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
 
         val delayMs = if (withDelay) 600L else 0L
         Handler(Looper.getMainLooper()).postDelayed({
@@ -914,6 +921,7 @@ class WebRTCClient(
 
     private fun startResetPolling() {
         try {
+            // ⭐ FIX: 5s → 1s agar child cepat tahu saat parent minta reset
             executor.scheduleWithFixedDelay(object : Runnable {
                 override fun run() {
                     if (executor.isShutdown) return
@@ -932,7 +940,7 @@ class WebRTCClient(
                         }
                     })
                 }
-            }, 0, 5, TimeUnit.SECONDS)
+            }, 0, 1, TimeUnit.SECONDS)
         } catch (_: RejectedExecutionException) {}
     }
 
@@ -1079,7 +1087,8 @@ class WebRTCClient(
                                     } catch (_: Exception) {}
                                 }
                             }
-                            val delay = if (hasData) 0L else 1L
+                            // ⭐ FIX: delay 0 di kedua kasus — long-poll server yang jaga
+                            val delay = 0L
                             scheduleIcePoll(exec, delay)
                         }
                     })
