@@ -15,16 +15,14 @@ class ScreenPermissionActivity : AppCompatActivity() {
             val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
             val deviceId = prefs.getString("device_id", null)
 
-            // Start ScreenProjectionService khusus mediaProjection.
-            // ScreenShareService TETAP jalan agar device tidak offline.
-            val intent = Intent(this, ScreenProjectionService::class.java).apply {
+            val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
                 putExtra("DEVICE_ID", deviceId)
                 putExtra("DATA", result.data)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(intent)
+                startForegroundService(serviceIntent)
             } else {
-                startService(intent)
+                startService(serviceIntent)
             }
         }
         finish()
