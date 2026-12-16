@@ -235,7 +235,6 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-            try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
 
             val sender = audioSender
             if (sender != null) {
@@ -281,7 +280,6 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-            try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Exception) {}
 
             val audioConstraints = MediaConstraints().apply {
                 mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
