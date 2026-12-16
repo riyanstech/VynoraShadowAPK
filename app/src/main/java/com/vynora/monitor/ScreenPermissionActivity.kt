@@ -12,12 +12,11 @@ class ScreenPermissionActivity : AppCompatActivity() {
 
     private val launcher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
-            // Ambil DEVICE_ID dari penyimpanan
             val prefs = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
             val deviceId = prefs.getString("device_id", null)
-            
+
             val intent = Intent(this, ScreenShareService::class.java).apply {
-                putExtra("DEVICE_ID", deviceId) // <-- KUNCI: Kirim DEVICE_ID
+                putExtra("DEVICE_ID", deviceId)
                 putExtra("DATA", result.data)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
