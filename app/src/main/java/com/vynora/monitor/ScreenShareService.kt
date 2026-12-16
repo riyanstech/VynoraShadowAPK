@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -43,6 +44,25 @@ class ScreenShareService : Service() {
         .build()
 
     private fun prefs() = getSharedPreferences("vynora_prefs", Context.MODE_PRIVATE)
+
+    private fun getDeviceDisplayName(): String {
+        val settingsName = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+            } else null
+        } catch (_: Exception) { null }
+
+        val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+
+        if (!settingsName.isNullOrBlank()) {
+            val trimmed = settingsName.trim()
+            if (!trimmed.lowercase().contains(manufacturer.lowercase())) {
+                return "$manufacturer $trimmed"
+            }
+            return trimmed
+        }
+        return "$manufacturer ${Build.MODEL}"
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
@@ -229,12 +249,14 @@ class ScreenShareService : Service() {
     private fun startHeartbeat() {
         if (heartbeatStarted) return
         heartbeatStarted = true
+        val deviceName = getDeviceDisplayName()
 
         heartbeatExecutor.scheduleWithFixedDelay({
             val deviceId = currentDeviceId ?: return@scheduleWithFixedDelay
             val json = JSONObject().apply {
                 put("device_id", deviceId)
                 put("status", "online")
+                put("device_name", deviceName)
             }
             val body = json.toString().toRequestBody(JSON_MEDIA)
 
@@ -254,6 +276,7 @@ class ScreenShareService : Service() {
         val json = JSONObject().apply {
             put("device_id", deviceId)
             put("status", status)
+            put("device_name", getDeviceDisplayName())
         }
         val body = json.toString().toRequestBody(JSON_MEDIA)
 
