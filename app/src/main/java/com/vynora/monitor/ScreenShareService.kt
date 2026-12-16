@@ -73,7 +73,6 @@ class ScreenShareService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // ⭐ Handle sinyal dari MainActivity.onResume → upgrade FGS type + start camera
         if (intent?.action == ACTION_APP_FOREGROUND) {
             Log.d(TAG, "APP_FOREGROUND signal received")
             handleAppForeground()
@@ -104,19 +103,22 @@ class ScreenShareService : Service() {
                 return START_NOT_STICKY
             }
 
-            // ⭐ FIX #1: RECOMPUTE FGS type setiap kali — JANGAN pakai saved value
-            // Saved value bisa berisi MEDIA_PROJECTION/CAMERA/MICROPHONE dari sesi
-            // sebelumnya yang tidak valid setelah reboot → throw SecurityException
-            val fgsType = computeFgsType(screenIntent)
+            val isScreenFlow = screenIntent != null
 
-            Log.d(TAG, "Computing FGS type=$fgsType (screen=${screenIntent != null})")
+            Log.d(TAG, "onStartCommand: mode=${if (isScreenFlow) "SCREEN" else "BASE"}")
 
-            // ⭐ FIX #2: 3-level fallback chain
-            // Level 1: full type (bisa gagal di Android 14+ kalau dari background)
-            // Level 2: DATA_SYNC only (diizinkan dari BOOT_COMPLETED di Android 14+)
-            // Level 3: plain (fallback terakhir — bisa gagal juga di Android 14+)
-            if (!startForegroundWithFallback(fgsType, notification)) {
-                Log.e(TAG, "All startForeground levels failed — stopping service")
+            // ⭐ FIX #1: Use DIFFERENT startForeground function for screen flow
+            // Screen flow: NEVER fallback to DATA_SYNC (breaks MediaProjection)
+            // Base flow: use DATA_SYNC fallback (safe)
+            val started = if (isScreenFlow) {
+                startForegroundForScreen(notification)
+            } else {
+                val fgsType = computeBaseFgsType()
+                startForegroundForBase(fgsType, notification)
+            }
+
+            if (!started) {
+                Log.e(TAG, "startForeground failed for ${if (isScreenFlow) "SCREEN" else "BASE"} mode — stopping")
                 stopSelf()
                 return START_NOT_STICKY
             }
@@ -130,20 +132,15 @@ class ScreenShareService : Service() {
                 startNetworkMonitoring()
             }
 
-            // ⭐ FIX #3: WebRTC lifecycle
-            // - screenIntent ada → screen mode
-            // - screenIntent null → camera mode (default setelah reboot)
-            if (screenIntent != null) {
+            // ⭐ WebRTC lifecycle
+            if (isScreenFlow) {
                 if (webRTCClient == null) {
                     webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
                     webRTCClient?.startStreaming(screenIntent)
                 } else {
-                    webRTCClient?.updateScreenIntent(screenIntent)
+                    webRTCClient?.updateScreenIntent(screenIntent!!)
                 }
             } else if (webRTCClient == null) {
-                // Base service — start WebRTC with CAMERA mode
-                // (Bisa gagal di Android 14+ karena FGS type tidak include CAMERA,
-                //  tapi heartbeat + shell commands tetap jalan → device ONLINE)
                 webRTCClient = WebRTCClient(this, currentDeviceId!!, null)
                 webRTCClient?.startStreaming(null)
             }
@@ -154,10 +151,92 @@ class ScreenShareService : Service() {
         return START_STICKY
     }
 
-    // ⭐ FIX: Recompute FGS type setiap kali, berdasarkan kondisi aktual
-    // Tidak pakai saved value dari prefs (bisa stale)
-    private fun computeFgsType(screenIntent: Intent?): Int {
+    // ⭐ FIX #2: Base flow — compute FGS type for base service (camera mode)
+    private fun computeBaseFgsType(): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return 0
+
+        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+
+        // Android 14+ restricts CAMERA/MICROPHONE from background
+        // Only add these types on Android 13- (where BOOT_COMPLETED exemption applies)
+        val isAndroid14Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        if (!isAndroid14Plus) {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            val hasMicPerm = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+
+            if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+
+        return t
+    }
+
+    // ⭐ FIX #3: Base flow — startForeground with safe fallback
+    private fun startForegroundForBase(fgsType: Int, notification: Notification): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return try {
+                startForeground(NOTIFICATION_ID, notification)
+                Log.d(TAG, "Base FGS pre-Q succeeded")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Base FGS pre-Q failed: ${e.message}")
+                false
+            }
+        }
+
+        // Level 1: computed type (usually DATA_SYNC on Android 14+)
+        if (fgsType != 0) {
+            try {
+                startForeground(NOTIFICATION_ID, notification, fgsType)
+                Log.d(TAG, "Base FGS Level 1 succeeded: type=$fgsType")
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "Base FGS Level 1 failed (type=$fgsType): ${e.message}")
+            }
+        }
+
+        // Level 2: DATA_SYNC only (safe fallback)
+        try {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+            Log.d(TAG, "Base FGS Level 2 (DATA_SYNC) succeeded")
+            return true
+        } catch (e: Exception) {
+            Log.w(TAG, "Base FGS Level 2 failed: ${e.message}")
+        }
+
+        // Level 3: plain
+        try {
+            startForeground(NOTIFICATION_ID, notification)
+            Log.d(TAG, "Base FGS Level 3 (plain) succeeded")
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "Base FGS Level 3 failed: ${e.message}")
+            false
+        }
+        return false
+    }
+
+    // ⭐ FIX #4: Screen flow — startForeground with PROGRESSIVE MEDIA_PROJECTION fallback
+    // CRITICAL: Never fallback to DATA_SYNC (that kills MediaProjection)
+    private fun startForegroundForScreen(notification: Notification): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return try {
+                startForeground(NOTIFICATION_ID, notification)
+                Log.d(TAG, "Screen FGS pre-Q succeeded")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Screen FGS pre-Q failed: ${e.message}")
+                false
+            }
+        }
 
         val hasCameraPerm = ContextCompat.checkSelfPermission(
             this, Manifest.permission.CAMERA
@@ -166,79 +245,50 @@ class ScreenShareService : Service() {
             this, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        if (screenIntent != null) {
-            // Screen flow: butuh MEDIA_PROJECTION
-            var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            return t
+        // Build progressive fallback chain
+        // Priority: MEDIA_PROJECTION must succeed
+        // Audio (MICROPHONE) > Camera (CAMERA) > nothing
+        val typeOptions = mutableListOf<Int>()
+
+        // Option 1: Full (MEDIA_PROJECTION + MICROPHONE + CAMERA)
+        var fullType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        if (hasMicPerm) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        if (hasCameraPerm) fullType = fullType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        typeOptions.add(fullType)
+
+        // Option 2: MEDIA_PROJECTION + MICROPHONE (drop camera — mic more important for monitoring)
+        if (hasMicPerm && hasCameraPerm) {
+            typeOptions.add(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
         }
 
-        // Base service (no screen)
-        // Android 14+: CAMERA + MICROPHONE tidak bisa dari background
-        // Android 13-: bisa (BOOT_COMPLETED exemption)
-        var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-
-        val isAndroid14Plus = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-        if (!isAndroid14Plus) {
-            if (hasCameraPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            if (hasMicPerm) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        // Option 3: MEDIA_PROJECTION + CAMERA (drop mic)
+        if (hasCameraPerm && hasMicPerm) {
+            typeOptions.add(
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            )
         }
 
-        return t
-    }
+        // Option 4: MEDIA_PROJECTION only (MINIMUM for screen capture to work)
+        typeOptions.add(ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
 
-    // ⭐ 3-level fallback untuk startForeground
-    private fun startForegroundWithFallback(fgsType: Int, notification: Notification): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return try {
-                startForeground(NOTIFICATION_ID, notification)
-                Log.d(TAG, "startForeground (pre-Q) succeeded")
-                true
-            } catch (e: Exception) {
-                Log.e(TAG, "startForeground (pre-Q) failed: ${e.message}")
-                false
-            }
-        }
-
-        // Level 1: full computed type
-        if (fgsType != 0) {
+        for ((index, type) in typeOptions.withIndex()) {
             try {
-                startForeground(NOTIFICATION_ID, notification, fgsType)
-                Log.d(TAG, "startForeground Level 1 succeeded: type=$fgsType")
+                startForeground(NOTIFICATION_ID, notification, type)
+                Log.d(TAG, "Screen FGS Level ${index + 1} succeeded: type=$type")
                 return true
             } catch (e: Exception) {
-                Log.w(TAG, "Level 1 failed (type=$fgsType): ${e.message}")
+                Log.w(TAG, "Screen FGS Level ${index + 1} failed (type=$type): ${e.message}")
             }
         }
 
-        // Level 2: DATA_SYNC only (aman di semua versi Android Q+)
-        try {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-            Log.d(TAG, "startForeground Level 2 (DATA_SYNC) succeeded")
-            return true
-        } catch (e: Exception) {
-            Log.w(TAG, "Level 2 (DATA_SYNC) failed: ${e.message}")
-        }
-
-        // Level 3: plain startForeground (deprecated API 34+, tapi masih jalan)
-        try {
-            startForeground(NOTIFICATION_ID, notification)
-            Log.d(TAG, "startForeground Level 3 (plain) succeeded")
-            return true
-        } catch (e: Exception) {
-            Log.e(TAG, "Level 3 (plain) failed: ${e.message}")
-            return false
-        }
+        Log.e(TAG, "All screen FGS options failed — screen capture will not work")
+        return false
     }
 
-    // ⭐ Dipanggil saat MainActivity.onResume (app foreground)
-    // Upgrade FGS type ke CAMERA + MICROPHONE (diizinkan karena app foreground)
-    // + start WebRTC camera mode kalau belum jalan
     private fun handleAppForeground() {
         Log.d(TAG, "handleAppForeground — upgrading FGS type")
 
@@ -262,7 +312,6 @@ class ScreenShareService : Service() {
             }
         }
 
-        // Start WebRTC camera mode kalau belum ada
         if (webRTCClient == null && currentDeviceId != null) {
             val hasCameraPerm = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CAMERA
@@ -273,15 +322,12 @@ class ScreenShareService : Service() {
                 webRTCClient?.startStreaming(null)
             }
         } else if (webRTCClient != null) {
-            // Force reconnect untuk memastikan camera aktif
             webRTCClient?.forceReconnect("foreground-upgrade")
         }
 
-        // Immediate heartbeat
         sendHeartbeatNow()
     }
 
-    // ⭐ Network monitoring: force reconnect saat network berubah
     private fun startNetworkMonitoring() {
         if (connectivityManager != null) return
         try {
@@ -336,8 +382,6 @@ class ScreenShareService : Service() {
         })
     }
 
-    // ⭐ onTaskRemoved: user swipe app dari recents → service tetap jalan
-    // START_STICKY + foreground service = OS tidak kill service
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d(TAG, "onTaskRemoved — app swipe detected, service continues")
         super.onTaskRemoved(rootIntent)
@@ -419,7 +463,6 @@ class ScreenShareService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        // Tap notifikasi → buka MainActivity → trigger APP_FOREGROUND signal
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -494,24 +537,9 @@ class ScreenShareService : Service() {
     }
 
     override fun onDestroy() {
-        // ⭐ FIX: JANGAN panggil updateStatus("offline") di sini
-        // Alasannya:
-        // 1. Kalau service restart karena START_STICKY, onDestroy dipanggil
-        //    lalu onStartCommand dipanggil lagi — kalau kita mark offline,
-        //    device tampil offline sebentar (false offline)
-        // 2. Kalau OS kill service karena memory pressure, onDestroy dipanggil
-        //    tapi kita tetap akan restart via STICKY — false offline
-        // 3. Server-side timeout (45s) sudah handle offline detection otomatis
-        //
-        // Jadi cukup skip — biarkan server timeout yang handle.
-
-        Log.d(TAG, "onDestroy — NOT marking offline (server timeout will handle)")
-
+        Log.d(TAG, "onDestroy — NOT marking offline (server timeout handles it)")
         heartbeatStarted = false
         try { stopNetworkMonitoring() } catch (_: Exception) {}
-
-        // Note: JANGAN hapus "fgs_type" dari prefs, tapi juga JANGAN pakai lagi.
-        // Kita selalu recompute fgs_type di computeFgsType().
 
         try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
         try { commandExecutor.shutdownNow() } catch (_: Exception) {}
