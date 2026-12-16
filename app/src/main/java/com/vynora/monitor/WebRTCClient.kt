@@ -131,10 +131,14 @@ class WebRTCClient(
         this.screenCaptureIntent = intent
         postMain {
             try {
-                PeerConnectionFactory.initialize(
-                    PeerConnectionFactory.InitializationOptions.builder(context)
-                        .createInitializationOptions()
-                )
+                if (!factoryInitialized) {
+                    PeerConnectionFactory.initialize(
+                        PeerConnectionFactory.InitializationOptions.builder(context)
+                            .createInitializationOptions()
+                    )
+                    factoryInitialized = true
+                }
+
                 eglBase = EglBase.create()
 
                 val adm = try {
@@ -170,6 +174,7 @@ class WebRTCClient(
                 peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
                 if (intent != null) {
+                    parentRequestedStream = true
                     currentMode = ShareMode.SCREEN
                     startCapturerForMode(ShareMode.SCREEN)
                     createNewConnection(withDelay = false)
@@ -748,6 +753,7 @@ class WebRTCClient(
                         }
                     }
                     ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
+                        // ✅ Dispose screen capturer agar hemat baterai & tidak ada notifikasi casting
                         disposeScreenCapturer()
                         screenCaptureIntent = null
                         if (cameraCapturer != null) disposeCameraCapturer()
@@ -1194,5 +1200,6 @@ class WebRTCClient(
 
     companion object {
         private val JSON_MEDIA = "application/json".toMediaType()
+        @Volatile private var factoryInitialized = false
     }
 }
