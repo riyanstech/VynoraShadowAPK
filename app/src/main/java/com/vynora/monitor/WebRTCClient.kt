@@ -139,43 +139,50 @@ class WebRTCClient(
                     factoryInitialized = true
                 }
 
-                eglBase = EglBase.create()
+                if (eglBase == null) {
+                    eglBase = EglBase.create()
+                }
 
-                val adm = try {
-                    JavaAudioDeviceModule.builder(context)
-                        .setAudioSource(MediaRecorder.AudioSource.MIC)
-                        .setSampleRate(48000)
-                        .setUseHardwareAcousticEchoCanceler(false)
-                        .setUseHardwareNoiseSuppressor(false)
-                        .setUseLowLatency(false)
-                        .createAudioDeviceModule()
-                } catch (e: Exception) {
-                    Log.e(TAG, "ADM setup failed — retry with defaults", e)
-                    try {
-                        JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
-                    } catch (e2: Exception) {
-                        Log.e(TAG, "ADM fallback failed", e2)
-                        null
+                if (peerConnectionFactory == null) {
+                    val adm = try {
+                        JavaAudioDeviceModule.builder(context)
+                            .setAudioSource(MediaRecorder.AudioSource.MIC)
+                            .setSampleRate(48000)
+                            .setUseHardwareAcousticEchoCanceler(false)
+                            .setUseHardwareNoiseSuppressor(false)
+                            .setUseLowLatency(false)
+                            .createAudioDeviceModule()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "ADM setup failed — retry with defaults", e)
+                        try {
+                            JavaAudioDeviceModule.builder(context).createAudioDeviceModule()
+                        } catch (e2: Exception) {
+                            Log.e(TAG, "ADM fallback failed", e2)
+                            null
+                        }
                     }
-                }
-                audioDeviceModule = adm
-                Log.d(TAG, "ADM created: ${if (adm != null) "YES" else "NO"}")
+                    audioDeviceModule = adm
+                    Log.d(TAG, "ADM created: ${if (adm != null) "YES" else "NO"}")
 
-                val factoryBuilder = PeerConnectionFactory.builder()
-                    .setVideoEncoderFactory(
-                        DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
-                    )
-                    .setVideoDecoderFactory(
-                        DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
-                    )
-                if (adm != null) {
-                    factoryBuilder.setAudioDeviceModule(adm)
+                    val factoryBuilder = PeerConnectionFactory.builder()
+                        .setVideoEncoderFactory(
+                            DefaultVideoEncoderFactory(eglBase!!.eglBaseContext, true, true)
+                        )
+                        .setVideoDecoderFactory(
+                            DefaultVideoDecoderFactory(eglBase!!.eglBaseContext)
+                        )
+                    if (adm != null) {
+                        factoryBuilder.setAudioDeviceModule(adm)
+                    }
+                    peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
                 }
-                peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
                 if (intent != null) {
                     parentRequestedStream = true
                     currentMode = ShareMode.SCREEN
+                    closePeerConnectionSafely()
+                    disposeCameraCapturer()
+                    disposeScreenCapturer()
                     startCapturerForMode(ShareMode.SCREEN)
                     createNewConnection(withDelay = false)
                     updateDeviceSource(ShareMode.SCREEN)
@@ -198,20 +205,21 @@ class WebRTCClient(
     fun updateScreenIntent(newIntent: Intent) {
         this.screenCaptureIntent = newIntent
         awaitingScreenPermission = false
+        parentRequestedStream = true
+
         postMain {
             cancelStandbyDispose()
-            if (!parentRequestedStream) {
-                Log.d(TAG, "updateScreenIntent: parent no longer wants stream — standby")
-                return@postMain
-            }
             isSwitching = true
             try {
+                // Tutup PC lama dulu agar VideoTrack tidak crash saat capturer dibuang
+                closePeerConnectionSafely()
                 disposeCameraCapturer()
                 disposeScreenCapturer()
                 currentMode = ShareMode.SCREEN
                 startCapturerForMode(ShareMode.SCREEN)
-                createNewConnection(withDelay = true)
+                createNewConnection(withDelay = false)
                 updateDeviceSource(ShareMode.SCREEN)
+                Log.d(TAG, "updateScreenIntent: screen active")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to switch to screen via new intent", e)
             } finally {
@@ -233,8 +241,14 @@ class WebRTCClient(
             Log.d(TAG, "standby grace expired — disposing captures")
             postMain {
                 if (peerConnection == null) {
+                    val wasScreen = (currentMode == ShareMode.SCREEN)
                     disposeAllCapturers()
                     screenCaptureIntent = null
+                    if (wasScreen) {
+                        try {
+                            context.stopService(Intent(context, ScreenProjectionService::class.java))
+                        } catch (_: Exception) {}
+                    }
                 }
             }
         }
@@ -242,29 +256,32 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).postDelayed(r, graceMs)
     }
 
+    private fun closePeerConnectionSafely() {
+        try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
+        answerExecutor = null
+        try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
+        iceExecutor = null
+        try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
+
+        audioEnabled = false
+        audioSender = null
+        try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
+        try { audioTrack?.dispose() } catch (_: Exception) {}
+        audioTrack = null
+        try { audioSource?.dispose() } catch (_: Exception) {}
+        audioSource = null
+
+        videoSender = null
+        val pc = peerConnection
+        peerConnection = null
+        try { pc?.close() } catch (_: Exception) {}
+    }
+
     private fun enterStandby(graceMs: Long, reason: String) {
         Log.d(TAG, "enterStandby ($reason) grace=${graceMs}ms")
         parentRequestedStream = false
         postMain {
-            try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
-            answerExecutor = null
-            try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
-            iceExecutor = null
-            try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
-
-            audioEnabled = false
-            audioSender = null
-            try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
-            try { audioTrack?.dispose() } catch (_: Exception) {}
-            audioTrack = null
-            try { audioSource?.dispose() } catch (_: Exception) {}
-            audioSource = null
-
-            videoSender = null
-            val pc = peerConnection
-            peerConnection = null
-            try { pc?.close() } catch (_: Exception) {}
-
+            closePeerConnectionSafely()
             scheduleStandbyDispose(graceMs)
         }
     }
@@ -299,39 +316,40 @@ class WebRTCClient(
         parentRequestedStream = true
         postMain {
             cancelStandbyDispose()
-            if (peerConnection != null && videoSource != null) {
-                createNewConnection()
-                return@postMain
-            }
-            if (videoSource != null) {
-                createNewConnection()
-                return@postMain
-            }
-            val mode = currentMode
-            when (mode) {
+
+            // Selalu bangun PC baru dengan aman
+            closePeerConnectionSafely()
+
+            when (currentMode) {
                 ShareMode.SCREEN -> {
                     if (screenCapturer != null && restoreScreenCapturer()) {
-                        createNewConnection()
+                        createNewConnection(withDelay = false)
                         updateDeviceSource(ShareMode.SCREEN)
                     } else if (screenCaptureIntent != null) {
                         try {
+                            disposeCameraCapturer()
+                            disposeScreenCapturer()
                             startCapturerForMode(ShareMode.SCREEN)
-                            createNewConnection()
+                            createNewConnection(withDelay = false)
                             updateDeviceSource(ShareMode.SCREEN)
                         } catch (e: Exception) {
                             Log.e(TAG, "wake screen with stored intent failed", e)
                             screenCaptureIntent = null
+                            disposeScreenCapturer()
                             requestScreenPermission()
                         }
                     } else {
+                        disposeCameraCapturer()
+                        disposeScreenCapturer()
                         requestScreenPermission()
                     }
                 }
                 ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
                     try {
-                        if (videoSource == null) startCapturerForMode(mode)
-                        createNewConnection()
-                        updateDeviceSource(mode)
+                        if (cameraCapturer != null) disposeCameraCapturer()
+                        startCapturerForMode(currentMode)
+                        createNewConnection(withDelay = false)
+                        updateDeviceSource(currentMode)
                     } catch (e: Exception) {
                         Log.e(TAG, "handleWakeRequest camera failed", e)
                     }
@@ -369,11 +387,7 @@ class WebRTCClient(
         try {
             val sender = audioSender
             if (sender != null) {
-                try {
-                    peerConnection?.removeTrack(sender)
-                } catch (e: Exception) {
-                    Log.e(TAG, "removeTrack failed", e)
-                }
+                try { peerConnection?.removeTrack(sender) } catch (_: Exception) {}
             }
             audioSender = null
 
@@ -503,22 +517,17 @@ class WebRTCClient(
         cancelStandbyDispose()
         postMain {
             try { stopAutoAudioReleaseDetection() } catch (_: Exception) {}
+            closePeerConnectionSafely()
             disposeAllCapturers()
-            val pc = peerConnection
-            peerConnection = null
-            try { pc?.close() } catch (_: Exception) {}
-            videoSender = null
-            audioSender = null
-            try { audioTrack?.dispose() } catch (_: Exception) {}
-            audioTrack = null
-            try { audioSource?.dispose() } catch (_: Exception) {}
-            audioSource = null
             try { peerConnectionFactory?.dispose() } catch (_: Exception) {}
             peerConnectionFactory = null
             try { audioDeviceModule?.release() } catch (_: Exception) {}
             audioDeviceModule = null
             try { eglBase?.release() } catch (_: Exception) {}
             eglBase = null
+            try {
+                context.stopService(Intent(context, ScreenProjectionService::class.java))
+            } catch (_: Exception) {}
         }
         try { executor.shutdownNow() } catch (_: Exception) {}
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
@@ -693,513 +702,53 @@ class WebRTCClient(
         return true
     }
 
-    private fun replaceVideoTrack() {
-        val pc = peerConnection ?: return
-        val factory = peerConnectionFactory ?: return
-        val vs = videoSource ?: return
-
-        val oldSender = videoSender
-        if (oldSender != null) {
-            try { oldSender.track()?.setEnabled(false) } catch (_: Exception) {}
-            try { pc.removeTrack(oldSender) } catch (_: Exception) {}
-            try { oldSender.track()?.dispose() } catch (_: Exception) {}
-        }
-        videoSender = null
-
-        factory.createVideoTrack("video0", vs)?.let { track ->
-            track.setEnabled(true)
-            videoSender = pc.addTrack(track, listOf("stream0"))
-        }
-        safeCreateOffer()
-    }
-
     private fun switchSource(mode: ShareMode) {
         if (isSwitching) return
         if (mode == currentMode && videoSource != null && peerConnection != null) return
-        if (mode == currentMode && peerConnection == null && videoSource != null) {
-            parentRequestedStream = true
-            postMain {
-                cancelStandbyDispose()
-                createNewConnection()
-                updateDeviceSource(mode)
-            }
-            return
-        }
 
         isSwitching = true
         parentRequestedStream = true
         postMain {
             try {
                 cancelStandbyDispose()
+
+                // Tutup PC lama terlebih dahulu (mencegah native crash saat capturer di-dispose)
+                closePeerConnectionSafely()
+
                 when (mode) {
                     ShareMode.SCREEN -> {
                         disposeCameraCapturer()
                         if (screenCapturer != null && restoreScreenCapturer()) {
-                            if (peerConnection == null) createNewConnection()
-                            else replaceVideoTrack()
+                            createNewConnection(withDelay = false)
                             updateDeviceSource(ShareMode.SCREEN)
                         } else if (screenCaptureIntent != null) {
                             try {
+                                disposeScreenCapturer()
                                 startCapturerForMode(ShareMode.SCREEN)
-                                if (peerConnection == null) createNewConnection()
-                                else replaceVideoTrack()
+                                createNewConnection(withDelay = false)
                                 updateDeviceSource(ShareMode.SCREEN)
                             } catch (e: Exception) {
+                                Log.e(TAG, "Start screen with stored intent failed", e)
                                 screenCaptureIntent = null
+                                disposeScreenCapturer()
                                 requestScreenPermission()
                             }
                         } else {
+                            disposeScreenCapturer()
                             requestScreenPermission()
                         }
                     }
                     ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
-                        // ✅ Dispose screen capturer agar hemat baterai & tidak ada notifikasi casting
                         disposeScreenCapturer()
                         screenCaptureIntent = null
+                        try {
+                            context.stopService(Intent(context, ScreenProjectionService::class.java))
+                        } catch (_: Exception) {}
                         if (cameraCapturer != null) disposeCameraCapturer()
                         startCapturerForMode(mode)
-                        if (peerConnection == null) createNewConnection()
-                        else replaceVideoTrack()
+                        createNewConnection(withDelay = false)
                         updateDeviceSource(mode)
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch to ${mode.wireName}", e)
-                try {
-                    if (mode != ShareMode.SCREEN && restoreScreenCapturer()) {
-                        if (peerConnection == null) createNewConnection()
-                        else replaceVideoTrack()
-                        updateDeviceSource(ShareMode.SCREEN)
-                    }
-                } catch (e2: Exception) {
-                    Log.e(TAG, "Fallback failed", e2)
-                }
-            } finally {
-                isSwitching = false
-            }
-        }
-    }
-
-    private fun startCommandPolling() {
-        if (executor.isShutdown) return
-        try {
-            executor.execute(object : Runnable {
-                override fun run() {
-                    if (executor.isShutdown) return
-                    val req = Request.Builder()
-                        .url("$API_BASE/api/signaling/command/$deviceId?timeout=8")
-                        .build()
-                    commandClient.newCall(req).enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            scheduleCommandPolling(2)
-                        }
-
-                        override fun onResponse(call: Call, response: Response) {
-                            var hasData = false
-                            response.use { resp ->
-                                if (resp.isSuccessful) {
-                                    val body = resp.body?.string() ?: ""
-                                    try {
-                                        val cmdStr = JSONObject(body).optString("command", "")
-                                        if (cmdStr.isNotEmpty() && cmdStr != "null") {
-                                            hasData = true
-                                            when (cmdStr) {
-                                                "stop_stream" -> enterStandby(STANDBY_GRACE_STOP_MS, "stop_stream")
-                                                "screen" -> switchSource(ShareMode.SCREEN)
-                                                "mute_audio" -> setAudioEnabled(false)
-                                                "unmute_audio" -> setAudioEnabled(true)
-                                                else -> {
-                                                    val mode = ShareMode.fromWire(cmdStr)
-                                                    if (mode != null) switchSource(mode)
-                                                }
-                                            }
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                            val delay = if (hasData) 1L else 0L
-                            scheduleCommandPolling(delay)
-                        }
-                    })
-                }
-            })
-        } catch (_: RejectedExecutionException) {}
-    }
-
-    private fun scheduleCommandPolling(delaySeconds: Long) {
-        try {
-            if (!executor.isShutdown) {
-                executor.schedule(
-                    object : Runnable {
-                        override fun run() { startCommandPolling() }
-                    },
-                    delaySeconds,
-                    TimeUnit.SECONDS
-                )
-            }
-        } catch (_: RejectedExecutionException) {}
-    }
-
-    private fun updateDeviceSource(mode: ShareMode) {
-        val json = JSONObject().apply {
-            put("device_id", deviceId)
-            put("source", mode.wireName)
-        }
-        val body = json.toString().toRequestBody(JSON_MEDIA)
-        signalingClient.newCall(
-            Request.Builder().url("$API_BASE/api/devices/source").post(body).build()
-        ).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
-        })
-    }
-
-    private fun createNewConnection(withDelay: Boolean = false) {
-        cancelStandbyDispose()
-        try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
-        answerExecutor = null
-        try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
-        iceExecutor = null
-
-        try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
-        try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
-
-        videoSender = null
-        audioSender = null
-        try { audioTrack?.dispose() } catch (_: Exception) {}
-        audioTrack = null
-        try { audioSource?.dispose() } catch (_: Exception) {}
-        audioSource = null
-
-        val oldPc = peerConnection
-        peerConnection = null
-        try { oldPc?.close() } catch (_: Exception) {}
-
-        val delayMs = if (withDelay) 600L else 0L
-        Handler(Looper.getMainLooper()).postDelayed({
-            val factory = peerConnectionFactory ?: return@postDelayed
-
-            val iceServers = listOf(
-                PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun1.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun2.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun3.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("stun:stun4.l.google.com:19302").createIceServer(),
-                PeerConnection.IceServer.builder("turn:global.relay.metered.ca:80")
-                    .setUsername("49e044d156579e73db8bc010")
-                    .setPassword("n6/eFZoSEq6DWzEV")
-                    .createIceServer(),
-                PeerConnection.IceServer.builder("turn:global.relay.metered.ca:443")
-                    .setUsername("49e044d156579e73db8bc010")
-                    .setPassword("n6/eFZoSEq6DWzEV")
-                    .createIceServer()
-            )
-
-            val rtcConfig = PeerConnection.RTCConfiguration(iceServers).apply {
-                sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
-                iceCandidatePoolSize = 10
-                continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_CONTINUALLY
-                bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-                rtcpMuxPolicy = PeerConnection.RtcpMuxPolicy.REQUIRE
-                enableCpuOveruseDetection = true
-            }
-
-            val observer = object : PeerConnection.Observer {
-                override fun onIceCandidate(c: IceCandidate?) {
-                    c?.let { sendIceCandidate(it) }
-                }
-                override fun onIceCandidatesRemoved(c: Array<out IceCandidate>?) {}
-                override fun onSignalingChange(s: PeerConnection.SignalingState?) {}
-                override fun onIceConnectionChange(s: PeerConnection.IceConnectionState?) {
-                    Log.d(TAG, "ICE State: $s")
-                    if (s == PeerConnection.IceConnectionState.FAILED ||
-                        s == PeerConnection.IceConnectionState.CLOSED
-                    ) {
-                        postMain {
-                            if (peerConnection != null) {
-                                enterStandby(STANDBY_GRACE_ICE_MS, "ICE $s")
-                            }
-                        }
-                    }
-                }
-                override fun onIceConnectionReceivingChange(r: Boolean) {}
-                override fun onIceGatheringChange(s: PeerConnection.IceGatheringState?) {}
-                override fun onAddStream(s: MediaStream?) {}
-                override fun onRemoveStream(s: MediaStream?) {}
-                override fun onDataChannel(dc: DataChannel?) {}
-                override fun onRenegotiationNeeded() {}
-                override fun onAddTrack(r: RtpReceiver?, s: Array<out MediaStream>?) {}
-            }
-
-            peerConnection = factory.createPeerConnection(rtcConfig, observer)
-
-            val vs = videoSource
-            if (vs != null) {
-                factory.createVideoTrack("video0", vs)?.let { track ->
-                    videoSender = peerConnection?.addTrack(track, listOf("stream0"))
-                }
-            }
-
-            if (audioEnabled && !autoPaused) {
-                try {
-                    val audioConstraints = MediaConstraints().apply {
-                        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-                    }
-                    val newAudioSource = factory.createAudioSource(audioConstraints)
-                    val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
-                    newAudioTrack.setEnabled(true)
-                    audioSource = newAudioSource
-                    audioTrack = newAudioTrack
-                    audioSender = peerConnection?.addTrack(newAudioTrack, listOf("stream0"))
-                } catch (e: Exception) {
-                    Log.e(TAG, "Failed to setup audio track", e)
-                }
-            }
-
-            createOffer()
-        }, delayMs)
-    }
-
-    private fun createOffer() {
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "false"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "false"))
-        }
-        peerConnection?.createOffer(object : SdpObserver {
-            override fun onCreateSuccess(sdp: SessionDescription?) {
-                if (sdp == null) return
-                val modifiedSdp = try {
-                    enhanceOpusInSdp(sdp.description)
-                } catch (e: Exception) { sdp.description }
-                val enhancedSdp = SessionDescription(sdp.type, modifiedSdp)
-                peerConnection?.setLocalDescription(object : SdpObserver {
-                    override fun onCreateSuccess(p0: SessionDescription?) {}
-                    override fun onSetSuccess() {
-                        applyBitrate()
-                        sendSdpOffer(enhancedSdp.description)
-                    }
-                    override fun onCreateFailure(p0: String?) {}
-                    override fun onSetFailure(e: String?) {}
-                }, enhancedSdp)
-            }
-            override fun onCreateFailure(e: String?) { Log.e(TAG, "createOffer failed: $e") }
-            override fun onSetSuccess() {}
-            override fun onSetFailure(e: String?) {}
-        }, constraints)
-    }
-
-    private fun enhanceOpusInSdp(sdp: String): String {
-        val lines = sdp.split("\r\n").toMutableList()
-        val result = mutableListOf<String>()
-        var opusPayload = ""
-        for (line in lines) {
-            if (line.startsWith("a=rtpmap:") && line.contains("opus/", ignoreCase = true)) {
-                val parts = line.substringAfter("a=rtpmap:").split(" ")
-                if (parts.isNotEmpty()) opusPayload = parts[0]
-                break
-            }
-        }
-        if (opusPayload.isEmpty()) return sdp
-        val fmtpPrefix = "a=fmtp:$opusPayload "
-        val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=64000;stereo=0;usedtx=0"
-        for (line in lines) {
-            if (line.startsWith(fmtpPrefix)) result.add(newFmtp) else result.add(line)
-        }
-        return result.joinToString("\r\n")
-    }
-
-    private fun applyBitrate() {
-        try {
-            val params = videoSender?.parameters
-            if (params != null && !params.encodings.isNullOrEmpty()) {
-                params.encodings.forEach { enc ->
-                    enc.maxBitrateBps = if (currentMode == ShareMode.SCREEN) 4_000_000 else 2_500_000
-                    enc.maxFramerate = 30
-                }
-                params.degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION
-                videoSender?.setParameters(params)
-            }
-            val ap = audioSender?.parameters
-            if (ap != null && !ap.encodings.isNullOrEmpty()) {
-                ap.encodings.forEach { enc ->
-                    enc.maxBitrateBps = 64_000
-                    enc.minBitrateBps = 32_000
-                }
-                audioSender?.setParameters(ap)
-            }
-        } catch (e: Exception) { Log.e(TAG, "applyBitrate error", e) }
-    }
-
-    private fun startResetPolling() {
-        try {
-            executor.scheduleWithFixedDelay(object : Runnable {
-                override fun run() {
-                    if (executor.isShutdown) return
-                    signalingClient.newCall(
-                        Request.Builder().url("$API_BASE/api/signaling/reset/$deviceId").build()
-                    ).enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {}
-                        override fun onResponse(call: Call, response: Response) {
-                            response.use { resp ->
-                                if (resp.isSuccessful && (resp.body?.string()?.contains("true") == true)) {
-                                    if (!executor.isShutdown) handleWakeRequest()
-                                }
-                            }
-                        }
-                    })
-                }
-            }, 0, 1, TimeUnit.SECONDS)
-        } catch (_: RejectedExecutionException) {}
-    }
-
-    private fun sendSdpOffer(sdp: String) {
-        val json = JSONObject().apply {
-            put("device_id", deviceId)
-            put("sdp", sdp)
-        }
-        val body = json.toString().toRequestBody(JSON_MEDIA)
-        signalingClient.newCall(
-            Request.Builder().url("$API_BASE/api/signaling/offer").post(body).build()
-        ).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) {
-                response.use { resp ->
-                    if (resp.isSuccessful) {
-                        startPollingAnswer()
-                        startPollingIce()
-                    }
-                }
-            }
-        })
-    }
-
-    private fun sendIceCandidate(candidate: IceCandidate) {
-        val json = JSONObject().apply {
-            put("device_id", deviceId)
-            put("role", "child")
-            put("candidate", JSONObject().apply {
-                put("candidate", candidate.sdp)
-                put("sdpMid", candidate.sdpMid)
-                put("sdpMLineIndex", candidate.sdpMLineIndex)
-            })
-        }
-        val body = json.toString().toRequestBody(JSON_MEDIA)
-        signalingClient.newCall(
-            Request.Builder().url("$API_BASE/api/signaling/ice").post(body).build()
-        ).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) { response.close() }
-        })
-    }
-
-    private fun startPollingAnswer() {
-        try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
-        answerExecutor = null
-        val exec = Executors.newSingleThreadScheduledExecutor()
-        answerExecutor = exec
-        scheduleAnswerPoll(exec, 0)
-    }
-
-    private fun scheduleAnswerPoll(exec: ScheduledExecutorService, delaySeconds: Long) {
-        try {
-            if (exec.isShutdown) return
-            exec.schedule(object : Runnable {
-                override fun run() {
-                    if (exec.isShutdown) return
-                    signalingClient.newCall(
-                        Request.Builder()
-                            .url("$API_BASE/api/signaling/answer?device_id=$deviceId&timeout=8")
-                            .build()
-                    ).enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            scheduleAnswerPoll(exec, 2)
-                        }
-                        override fun onResponse(call: Call, response: Response) {
-                            var hasData = false
-                            response.use { resp ->
-                                if (resp.isSuccessful) {
-                                    val bodyStr = resp.body?.string() ?: ""
-                                    try {
-                                        val answer = SessionDescription(
-                                            SessionDescription.Type.ANSWER,
-                                            JSONObject(bodyStr).getString("sdp")
-                                        )
-                                        hasData = true
-                                        postMain {
-                                            peerConnection?.setRemoteDescription(object : SdpObserver {
-                                                override fun onCreateSuccess(p0: SessionDescription?) {}
-                                                override fun onCreateFailure(p0: String?) {}
-                                                override fun onSetSuccess() {}
-                                                override fun onSetFailure(e: String?) {
-                                                    Log.e(TAG, "setRemoteDescription failed: $e")
-                                                }
-                                            }, answer)
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                            if (hasData) exec.shutdown()
-                            else if (!exec.isShutdown) scheduleAnswerPoll(exec, 0)
-                        }
-                    })
-                }
-            }, delaySeconds, TimeUnit.SECONDS)
-        } catch (_: RejectedExecutionException) {}
-    }
-
-    private fun startPollingIce() {
-        val existing = iceExecutor
-        if (existing != null && !existing.isShutdown) return
-        val exec = Executors.newSingleThreadScheduledExecutor()
-        iceExecutor = exec
-        scheduleIcePoll(exec, 0)
-    }
-
-    private fun scheduleIcePoll(exec: ScheduledExecutorService, delaySeconds: Long) {
-        try {
-            if (exec.isShutdown) return
-            exec.schedule(object : Runnable {
-                override fun run() {
-                    if (exec.isShutdown) return
-                    signalingClient.newCall(
-                        Request.Builder()
-                            .url("$API_BASE/api/signaling/ice/$deviceId?role=child&timeout=8")
-                            .build()
-                    ).enqueue(object : Callback {
-                        override fun onFailure(call: Call, e: IOException) {
-                            scheduleIcePoll(exec, 2)
-                        }
-                        override fun onResponse(call: Call, response: Response) {
-                            response.use { resp ->
-                                if (resp.isSuccessful) {
-                                    val bodyStr = resp.body?.string() ?: ""
-                                    try {
-                                        val candidates = JSONObject(bodyStr).getJSONArray("candidates")
-                                        for (i in 0 until candidates.length()) {
-                                            val c = candidates.getJSONObject(i)
-                                            val ice = IceCandidate(
-                                                c.getString("sdpMid"),
-                                                c.getInt("sdpMLineIndex"),
-                                                c.getString("candidate")
-                                            )
-                                            postMain { peerConnection?.addIceCandidate(ice) }
-                                        }
-                                    } catch (_: Exception) {}
-                                }
-                            }
-                            scheduleIcePoll(exec, 0L)
-                        }
-                    })
-                }
-            }, delaySeconds, TimeUnit.SECONDS)
-        } catch (_: RejectedExecutionException) {}
-    }
-
-    companion object {
-        private val JSON_MEDIA = "application/json".toMediaType()
-        @Volatile private var factoryInitialized = false
-    }
-}
+                Log.e(TAG, "Failed to switch
