@@ -120,7 +120,18 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).post(block)
     }
 
-    fun startStreaming(intent: Intent) {
+    /**
+     * ⭐ FIX #6: startStreaming sekarang terima Intent? (nullable)
+     *
+     * - intent != null → screen share mode (dipanggil dari ScreenShareService saat ada screen intent)
+     * - intent == null → CAMERA mode (dipanggil dari base service saat boot / pairing)
+     *
+     * Saat mode camera:
+     *  - try CAMERA_FRONT dulu (biasanya lebih berguna untuk monitoring)
+     *  - kalau gagal (no front cam), fallback CAMERA_BACK
+     *  - kalau gak ada camera permission, WebRTC mulai audio-only (masih ada heartbeat + shell)
+     */
+    fun startStreaming(intent: Intent?) {
         this.screenCaptureIntent = intent
         postMain {
             try {
@@ -162,11 +173,46 @@ class WebRTCClient(
                 }
                 peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
-                startCapturerForMode(ShareMode.SCREEN)
+                // ⭐ Source initial:
+                // - Ada intent → screen
+                // - Tidak ada intent → camera (front, fallback back)
+                if (intent != null) {
+                    try {
+                        startCapturerForMode(ShareMode.SCREEN)
+                        Log.d(TAG, "Initial source: SCREEN")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Failed to start screen capturer", e)
+                    }
+                } else {
+                    val hasCameraPerm = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+
+                    if (hasCameraPerm) {
+                        try {
+                            startCapturerForMode(ShareMode.CAMERA_FRONT)
+                            Log.d(TAG, "Initial source: CAMERA_FRONT")
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Front camera failed: ${e.message}, trying back")
+                            try {
+                                startCapturerForMode(ShareMode.CAMERA_BACK)
+                                Log.d(TAG, "Initial source: CAMERA_BACK")
+                            } catch (e2: Exception) {
+                                Log.e(TAG, "No camera available: ${e2.message}")
+                            }
+                        }
+                    } else {
+                        Log.w(TAG, "No CAMERA permission — WebRTC will start without video")
+                    }
+                }
+
                 createNewConnection(withDelay = false)
                 startResetPolling()
                 startCommandPolling()
-                updateDeviceSource(ShareMode.SCREEN)
+                // ⭐ Update source di server sesuai mode initial
+                if (videoSource != null) {
+                    updateDeviceSource(currentMode)
+                }
                 startAutoAudioReleaseDetection()
             } catch (e: Exception) {
                 Log.e(TAG, "FATAL ERROR in startStreaming", e)
@@ -174,6 +220,11 @@ class WebRTCClient(
         }
     }
 
+    /**
+     * Dipanggil dari ScreenShareService saat user grant screen permission
+     * (via ScreenPermissionActivity → startForegroundService dengan DATA extra).
+     * Switch dari camera mode → screen mode.
+     */
     fun updateScreenIntent(newIntent: Intent) {
         this.screenCaptureIntent = newIntent
         postMain {
@@ -185,6 +236,7 @@ class WebRTCClient(
                 startCapturerForMode(ShareMode.SCREEN)
                 createNewConnection(withDelay = true)
                 updateDeviceSource(ShareMode.SCREEN)
+                Log.d(TAG, "Switched to SCREEN via new intent")
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to switch to screen via new intent", e)
             } finally {
@@ -631,11 +683,13 @@ class WebRTCClient(
                     replaceVideoTrack()
                     updateDeviceSource(mode)
                 } else {
+                    // Switch ke SCREEN
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
                         replaceVideoTrack()
                         updateDeviceSource(ShareMode.SCREEN)
                     } else {
+                        // Tidak ada screen capturer tersimpan — minta user grant screen
                         val intent = Intent(context, ScreenPermissionActivity::class.java)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
@@ -671,7 +725,6 @@ class WebRTCClient(
                         override fun onFailure(call: Call, e: IOException) {
                             scheduleCommandPolling(2)
                         }
-
                         override fun onResponse(call: Call, response: Response) {
                             var hasData = false
                             response.use { resp ->
@@ -747,9 +800,7 @@ class WebRTCClient(
         try { iceExecutor?.shutdownNow() } catch (_: Exception) {}
         iceExecutor = null
 
-        // ⭐ FIX: cancel request in-flight + evict koneksi stale.
-        // Tanpa ini, callback answer/ICE lama bisa korupsi PC baru &
-        // offer POST bisa pakai koneksi zombie → gagal reconnect setelah network outage.
+        // Cancel in-flight + evict stale connection
         try { signalingClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
 
