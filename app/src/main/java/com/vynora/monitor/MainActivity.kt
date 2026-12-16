@@ -53,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnManualConnect: MaterialButton
 
     private var pendingScreenCaptureAfterPermission = false
+    private var hasAutoTriggeredThisSession = false
 
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
@@ -84,9 +85,15 @@ class MainActivity : AppCompatActivity() {
 
             if (pendingScreenCaptureAfterPermission && deviceId != null) {
                 pendingScreenCaptureAfterPermission = false
-                startCoreService()
                 if (hasCameraPermission() && hasMicPermission()) {
-                    Toast.makeText(this, "Device is online. Screen share is available on demand.", Toast.LENGTH_LONG).show()
+                    launchScreenCapture()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "Camera and microphone permissions are required for audio/video streaming",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    updateUIState("paired")
                 }
             }
         }
@@ -108,7 +115,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(
                     this,
-                    "Screen sharing permission denied — device stays online, you can share screen later",
+                    "Screen sharing permission denied — tap 'Start Screen Sharing' to try again",
                     Toast.LENGTH_LONG
                 ).show()
                 updateUIState("paired")
@@ -177,20 +184,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (deviceId != null && !isServiceRunning()) {
-            startCoreService()
-        }
-    }
-
-    private fun startCoreService() {
-        if (deviceId == null) return
-        val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
-            putExtra("DEVICE_ID", deviceId)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        if (!hasAutoTriggeredThisSession && deviceId != null && !isServiceRunning()) {
+            if (hasCameraPermission() && hasMicPermission()) {
+                launchScreenCapture()
+            }
         }
     }
 
@@ -262,6 +259,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun launchScreenCapture() {
+        hasAutoTriggeredThisSession = true
         try {
             val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
@@ -294,7 +292,7 @@ class MainActivity : AppCompatActivity() {
                     imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_blue))
                     tvStatusTitle.text = "Ready"
                     tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
-                    tvStatusDesc.text = "Device online. Screen share is available on demand."
+                    tvStatusDesc.text = "Device paired. Tap 'Start Screen Sharing' if not started automatically."
                     tvStatusPill.visibility = View.GONE
                     btnStartScreenShare.isEnabled = true
                 }
@@ -304,10 +302,10 @@ class MainActivity : AppCompatActivity() {
                     imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_green))
                     tvStatusTitle.text = "Monitoring Active"
                     tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
-                    tvStatusDesc.text = "Device is online and ready for remote access"
+                    tvStatusDesc.text = "Screen and audio are being shared with the parent device"
                     tvStatusPill.visibility = View.VISIBLE
                     tvStatusPill.text = "● Online"
-                    btnStartScreenShare.isEnabled = true
+                    btnStartScreenShare.isEnabled = false
                 }
             }
         }
@@ -342,7 +340,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleManualCode(rawInput: String) {
         if (rawInput.isBlank()) {
-            Toast.makeText(this, "Please paste the link or enter the code first", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "Please paste the link or enter the code first",
+                Toast.LENGTH_SHORT
+            ).show()
             return
         }
         val token = extractToken(rawInput)
@@ -360,6 +362,12 @@ class MainActivity : AppCompatActivity() {
         pairWithServer(token)
     }
 
+    /**
+     * Get a human-friendly device name.
+     * Priority:
+     *   1. Settings.Global.DEVICE_NAME (user-visible name in Settings) + prepend manufacturer
+     *   2. Build.MANUFACTURER + Build.MODEL
+     */
     private fun getDeviceDisplayName(): String {
         val settingsName = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
@@ -424,7 +432,7 @@ class MainActivity : AppCompatActivity() {
                                 etManualCode.text?.clear()
                                 btnManualConnect.isEnabled = true
                                 updateUIState("paired")
-                                startCoreService()
+                                autoStartScreenShareAfterPairing()
                             }
                         } catch (e: Exception) {
                             runOnUiThread {
@@ -447,6 +455,15 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    private fun autoStartScreenShareAfterPairing() {
+        if (hasCameraPermission() && hasMicPermission()) {
+            launchScreenCapture()
+        } else {
+            pendingScreenCaptureAfterPermission = true
+            requestAllPermissions()
+        }
     }
 
     companion object {
