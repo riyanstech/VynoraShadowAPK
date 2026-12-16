@@ -362,9 +362,35 @@ class MainActivity : AppCompatActivity() {
         pairWithServer(token)
     }
 
+    /**
+     * Get a human-friendly device name.
+     * Priority:
+     *   1. Settings.Global.DEVICE_NAME (user-visible name in Settings) + prepend manufacturer
+     *   2. Build.MANUFACTURER + Build.MODEL
+     */
+    private fun getDeviceDisplayName(): String {
+        val settingsName = try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+                Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+            } else null
+        } catch (_: Exception) { null }
+
+        val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }
+
+        if (!settingsName.isNullOrBlank()) {
+            val trimmed = settingsName.trim()
+            if (!trimmed.lowercase().contains(manufacturer.lowercase())) {
+                return "$manufacturer $trimmed"
+            }
+            return trimmed
+        }
+        return "$manufacturer ${Build.MODEL}"
+    }
+
     private fun pairWithServer(token: String) {
+        val deviceDisplayName = getDeviceDisplayName()
         val json = JSONObject().apply {
-            put("name", "Android Target")
+            put("name", deviceDisplayName)
             put("browser", "Native App (${Build.MODEL})")
         }
         val body = json.toString().toRequestBody(JSON_MEDIA)
