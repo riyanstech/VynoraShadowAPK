@@ -162,7 +162,6 @@ class WebRTCClient(
                 }
                 peerConnectionFactory = factoryBuilder.createPeerConnectionFactory()
 
-                // Source initial: screen kalau ada intent, camera kalau tidak ada
                 if (intent != null) {
                     try {
                         startCapturerForMode(ShareMode.SCREEN)
@@ -206,8 +205,6 @@ class WebRTCClient(
         }
     }
 
-    // ⭐ NEW: Force reconnect — dipanggil dari ScreenShareService saat network berubah
-    // atau saat app foreground upgrade. Restart PeerConnection tanpa restart factory.
     fun forceReconnect(reason: String = "manual") {
         Log.d(TAG, "forceReconnect: $reason")
         postMain {
@@ -219,23 +216,80 @@ class WebRTCClient(
         }
     }
 
+    /**
+     * ⭐ FIX: updateScreenIntent dengan ROLLBACK otomatis.
+     *
+     * Kalau screen capture gagal (misal SecurityException di Android 14 karena FGS type
+     * tidak include MEDIA_PROJECTION), kita rollback ke camera mode supaya parent
+     * tidak lihat black screen.
+     */
     fun updateScreenIntent(newIntent: Intent) {
         this.screenCaptureIntent = newIntent
         postMain {
             isSwitching = true
+            var screenStarted = false
+
             try {
                 disposeCameraCapturer()
                 disposeScreenCapturer()
                 currentMode = ShareMode.SCREEN
                 startCapturerForMode(ShareMode.SCREEN)
-                createNewConnection(withDelay = true)
-                updateDeviceSource(ShareMode.SCREEN)
-                Log.d(TAG, "Switched to SCREEN via new intent")
+                screenStarted = true
+                Log.d(TAG, "Screen capturer started successfully")
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch to screen via new intent", e)
-            } finally {
-                isSwitching = false
+                Log.e(TAG, "Failed to start screen capturer: ${e.message}", e)
             }
+
+            if (screenStarted) {
+                try {
+                    createNewConnection(withDelay = true)
+                    updateDeviceSource(ShareMode.SCREEN)
+                    Log.d(TAG, "Switched to SCREEN via new intent")
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to complete screen switch: ${e.message}", e)
+                    rollbackToCamera()
+                }
+            } else {
+                Log.w(TAG, "Screen failed — rolling back to camera")
+                rollbackToCamera()
+            }
+
+            isSwitching = false
+        }
+    }
+
+    private fun rollbackToCamera() {
+        try {
+            val hasCameraPerm = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+
+            if (!hasCameraPerm) {
+                Log.e(TAG, "rollbackToCamera: no CAMERA permission — cannot rollback")
+                createNewConnection(withDelay = true)
+                return
+            }
+
+            try {
+                startCapturerForMode(ShareMode.CAMERA_FRONT)
+                Log.d(TAG, "Rollback: CAMERA_FRONT started")
+            } catch (e: Exception) {
+                Log.w(TAG, "Rollback: front camera failed, trying back: ${e.message}")
+                try {
+                    startCapturerForMode(ShareMode.CAMERA_BACK)
+                    Log.d(TAG, "Rollback: CAMERA_BACK started")
+                } catch (e2: Exception) {
+                    Log.e(TAG, "Rollback: no camera available: ${e2.message}")
+                    createNewConnection(withDelay = true)
+                    return
+                }
+            }
+
+            createNewConnection(withDelay = true)
+            updateDeviceSource(currentMode)
+            Log.d(TAG, "Rollback completed: ${currentMode.wireName}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Rollback failed completely", e)
         }
     }
 
@@ -664,33 +718,46 @@ class WebRTCClient(
         isSwitching = true
 
         postMain {
+            var success = false
             try {
                 if (mode == ShareMode.CAMERA_FRONT || mode == ShareMode.CAMERA_BACK) {
                     if (cameraCapturer != null) disposeCameraCapturer()
                     startCapturerForMode(mode)
                     replaceVideoTrack()
                     updateDeviceSource(mode)
+                    success = true
+                    Log.d(TAG, "Switched to ${mode.wireName}")
                 } else {
                     disposeCameraCapturer()
                     if (restoreScreenCapturer()) {
                         replaceVideoTrack()
                         updateDeviceSource(ShareMode.SCREEN)
+                        success = true
+                        Log.d(TAG, "Switched to SCREEN (restored capturer)")
                     } else {
+                        Log.w(TAG, "No screen capturer — launching ScreenPermissionActivity")
                         val intent = Intent(context, ScreenPermissionActivity::class.java)
                             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(intent)
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch to ${mode.wireName}, fallback to screen", e)
-                try {
-                    disposeCameraCapturer()
-                    if (restoreScreenCapturer()) {
-                        replaceVideoTrack()
-                        updateDeviceSource(ShareMode.SCREEN)
+                Log.e(TAG, "Failed to switch to ${mode.wireName}: ${e.message}", e)
+                // Rollback to camera if screen failed
+                if (mode == ShareMode.SCREEN) {
+                    try {
+                        if (ContextCompat.checkSelfPermission(
+                                context, Manifest.permission.CAMERA
+                            ) == PackageManager.PERMISSION_GRANTED
+                        ) {
+                            startCapturerForMode(ShareMode.CAMERA_FRONT)
+                            replaceVideoTrack()
+                            updateDeviceSource(ShareMode.CAMERA_FRONT)
+                            Log.d(TAG, "Rollback: CAMERA_FRONT after screen fail")
+                        }
+                    } catch (e2: Exception) {
+                        Log.e(TAG, "Rollback failed", e2)
                     }
-                } catch (e2: Exception) {
-                    Log.e(TAG, "Fallback failed", e2)
                 }
             } finally {
                 isSwitching = false
