@@ -83,6 +83,12 @@ class MainActivity : AppCompatActivity() {
             }
             checkHiddenPermissions()
 
+            // ⭐ FIX #1: Selalu start base service begitu permission request selesai
+            // (apapun hasilnya). Device tetap ONLINE walau user tolak screen share.
+            if (deviceId != null && !isServiceRunning()) {
+                startBaseService()
+            }
+
             if (pendingScreenCaptureAfterPermission && deviceId != null) {
                 pendingScreenCaptureAfterPermission = false
                 if (hasCameraPermission() && hasMicPermission()) {
@@ -115,7 +121,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 Toast.makeText(
                     this,
-                    "Screen sharing permission denied — tap 'Start Screen Sharing' to try again",
+                    "Screen sharing permission denied — device remains ONLINE with camera mode. Tap 'Start Screen Sharing' to try again",
                     Toast.LENGTH_LONG
                 ).show()
                 updateUIState("paired")
@@ -173,6 +179,9 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Please pair the device first", Toast.LENGTH_LONG).show()
                 return@setOnClickListener
             }
+            // ⭐ Pastikan base service jalan dulu (kalau belum)
+            if (!isServiceRunning()) startBaseService()
+
             if (!hasCameraPermission() || !hasMicPermission()) {
                 pendingScreenCaptureAfterPermission = true
                 requestAllPermissions()
@@ -184,7 +193,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (!hasAutoTriggeredThisSession && deviceId != null && !isServiceRunning()) {
+        // ⭐ FIX #2: Kalau sudah pairing, tapi service belum jalan (misal habis force-stop),
+        // start base service dulu supaya device kembali ONLINE.
+        if (deviceId != null && !isServiceRunning()) {
+            startBaseService()
+        }
+
+        if (!hasAutoTriggeredThisSession && deviceId != null && isServiceRunning()) {
             if (hasCameraPermission() && hasMicPermission()) {
                 launchScreenCapture()
             }
@@ -292,7 +307,7 @@ class MainActivity : AppCompatActivity() {
                     imgStatusIcon.setColorFilter(ContextCompat.getColor(this, R.color.neon_blue))
                     tvStatusTitle.text = "Ready"
                     tvStatusTitle.setTextColor(ContextCompat.getColor(this, R.color.text_main))
-                    tvStatusDesc.text = "Device paired. Tap 'Start Screen Sharing' if not started automatically."
+                    tvStatusDesc.text = "Device online. Camera + shell commands ready. Tap 'Start Screen Sharing' for screen stream."
                     tvStatusPill.visibility = View.GONE
                     btnStartScreenShare.isEnabled = true
                 }
@@ -362,12 +377,6 @@ class MainActivity : AppCompatActivity() {
         pairWithServer(token)
     }
 
-    /**
-     * Get a human-friendly device name.
-     * Priority:
-     *   1. Settings.Global.DEVICE_NAME (user-visible name in Settings) + prepend manufacturer
-     *   2. Build.MANUFACTURER + Build.MODEL
-     */
     private fun getDeviceDisplayName(): String {
         val settingsName = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
@@ -457,12 +466,59 @@ class MainActivity : AppCompatActivity() {
         })
     }
 
+    /**
+     * ⭐ FIX #3: Setelah pairing sukses:
+     * 1) SELALU start base service (camera mode) → device langsung ONLINE
+     * 2) Request permissions (kalau belum)
+     * 3) Opsional: minta screen share permission (kalau user tolak, device tetap online)
+     */
     private fun autoStartScreenShareAfterPairing() {
-        if (hasCameraPermission() && hasMicPermission()) {
-            launchScreenCapture()
-        } else {
+        // Step 1 — WAJIB: start base service dulu
+        startBaseService()
+
+        // Step 2 — kalau permission belum lengkap, minta dulu
+        if (!hasCameraPermission() || !hasMicPermission()) {
             pendingScreenCaptureAfterPermission = true
             requestAllPermissions()
+            return
+        }
+
+        // Step 3 — coba minta screen share (opsional — user boleh tolak)
+        launchScreenCapture()
+    }
+
+    /**
+     * ⭐ NEW: start service dalam mode BASE (tanpa screen intent)
+     * Service akan:
+     *  - kirim heartbeat ke /api/devices/ping (device jadi ONLINE)
+     *  - polling command dari /api/terminal/poll (shell commands jalan)
+     *  - start WebRTCClient dengan CAMERA mode sebagai default
+     *  - polling signaling commands dari /api/signaling/command (switch source / audio)
+     */
+    private fun startBaseService() {
+        if (deviceId == null) {
+            Log.w("MainActivity", "startBaseService: deviceId null, abort")
+            return
+        }
+        val serviceIntent = Intent(this, ScreenShareService::class.java).apply {
+            putExtra("DEVICE_ID", deviceId)
+            // ⭐ PENTING: TIDAK ada "DATA" extra di sini.
+            // Service.onStartCommand akan tahu ini adalah mode base (camera)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+            Log.d("MainActivity", "Base service started (device will be ONLINE)")
+        } catch (e: Exception) {
+            Log.e("MainActivity", "Failed to start base service: ${e.message}", e)
+            Toast.makeText(
+                this,
+                "Failed to start monitoring service: ${e.message}",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
