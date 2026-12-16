@@ -90,6 +90,12 @@ class ScreenShareService : Service() {
                 this, Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
 
+            // ⭐ FIX #4: FGS type logic
+            // - Kalau ada screen intent: mediaProjection + camera + mic
+            // - Kalau base service (no screen): dataSync + mic + camera
+            //   Camera/mic FGS type penting supaya WebRTC Camera2Capturer + AudioRecord
+            //   bisa jalan dari background (Android 14+). Tanpa ini, camera mati saat
+            //   device unlock tapi app di background.
             val fgsType: Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 if (screenIntent != null) {
                     var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
@@ -101,12 +107,19 @@ class ScreenShareService : Service() {
                     }
                     t
                 } else {
-                    val saved = p.getInt("fgs_type", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                    if (hasMicPerm) saved or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else saved
+                    // Base service — device online + camera streaming
+                    var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                    if (hasMicPerm) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                    }
+                    if (hasCameraPerm) {
+                        t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                    }
+                    t
                 }
             } else 0
 
-            Log.d(TAG, "Starting FGS with type=$fgsType (camera=$hasCameraPerm, mic=$hasMicPerm)")
+            Log.d(TAG, "Starting FGS type=$fgsType (screen=${screenIntent != null}, camera=$hasCameraPerm, mic=$hasMicPerm)")
 
             var fgsStarted = false
             try {
@@ -122,8 +135,18 @@ class ScreenShareService : Service() {
             } catch (e: Exception) {
                 Log.e(TAG, "startForeground failed with type=$fgsType: ${e.message}")
                 try {
-                    startForeground(NOTIFICATION_ID, notification)
+                    // Fallback: coba DATA_SYNC saja (diizinkan dari background di API 34+)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
                     fgsStarted = true
+                    Log.w(TAG, "Fallback DATA_SYNC startForeground succeeded — camera may not work in background")
                 } catch (e2: Exception) {
                     Log.e(TAG, "Fallback startForeground failed: ${e2.message}")
                     stopSelf()
@@ -149,11 +172,26 @@ class ScreenShareService : Service() {
                 startCommandPolling()
             }
 
+            // ⭐ FIX #5: WebRTC lifecycle
+            // - screenIntent ada → WebRTC mulai screen mode (atau update existing client)
+            // - screenIntent null → WebRTC mulai camera mode (default)
             if (screenIntent != null) {
-                try { webRTCClient?.close() } catch (_: Exception) {}
-                webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
-                webRTCClient?.startStreaming(screenIntent)
+                if (webRTCClient == null) {
+                    // First time with screen — create client in screen mode
+                    webRTCClient = WebRTCClient(this, currentDeviceId!!, screenIntent)
+                    webRTCClient?.startStreaming(screenIntent)
+                } else {
+                    // Client sudah ada (base service) — switch ke screen
+                    webRTCClient?.updateScreenIntent(screenIntent)
+                }
+            } else if (webRTCClient == null) {
+                // Base service — start WebRTC in CAMERA mode
+                // Device akan langsung kirim offer → parent bisa lihat camera tanpa screen share
+                webRTCClient = WebRTCClient(this, currentDeviceId!!, null)
+                webRTCClient?.startStreaming(null)
             }
+            // else: webRTCClient sudah ada, screenIntent null → jangan ganggu
+            //       (service di-restart karena onResume, WebRTC sudah jalan)
         } catch (e: Exception) {
             Log.e(TAG, "Fatal error in onStartCommand: ${e.message}", e)
         }
@@ -281,51 +319,4 @@ class ScreenShareService : Service() {
         val body = json.toString().toRequestBody(JSON_MEDIA)
 
         statusClient.newCall(
-            Request.Builder().url("$API_BASE/api/devices/status").post(body).build()
-        ).enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {}
-            override fun onResponse(call: Call, response: Response) {
-                response.close()
-            }
-        })
-    }
-
-    private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "Vynora Service",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
-        }
-    }
-
-    override fun onDestroy() {
-        updateStatus("offline")
-        heartbeatStarted = false
-
-        try {
-            prefs().edit()
-                .putBoolean("service_running", false)
-                .remove("fgs_type")
-                .apply()
-        } catch (_: Exception) {}
-
-        try { heartbeatExecutor.shutdownNow() } catch (_: Exception) {}
-        try { commandExecutor.shutdownNow() } catch (_: Exception) {}
-        try { webRTCClient?.close() } catch (_: Exception) {}
-        webRTCClient = null
-
-        super.onDestroy()
-    }
-
-    override fun onBind(intent: Intent?): IBinder? = null
-
-    companion object {
-        private const val CHANNEL_ID = "VynoraChannel"
-        private const val NOTIFICATION_ID = 1
-        private const val TAG = "VYNORA_SERVICE"
-        private val JSON_MEDIA = "application/json".toMediaType()
-    }
-}
+            Request.Builder().url("
