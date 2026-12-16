@@ -162,7 +162,6 @@ class WebRTCClient(
                         }
                     }
                     audioDeviceModule = adm
-                    Log.d(TAG, "ADM created: ${if (adm != null) "YES" else "NO"}")
 
                     val factoryBuilder = PeerConnectionFactory.builder()
                         .setVideoEncoderFactory(
@@ -180,17 +179,12 @@ class WebRTCClient(
                 if (intent != null) {
                     parentRequestedStream = true
                     currentMode = ShareMode.SCREEN
-                    closePeerConnectionSafely()
-                    disposeCameraCapturer()
-                    disposeScreenCapturer()
-                    startCapturerForMode(ShareMode.SCREEN)
-                    createNewConnection(withDelay = false)
-                    updateDeviceSource(ShareMode.SCREEN)
-                    Log.d(TAG, "startStreaming: screen mode active")
+                    screenCaptureIntent = intent
+                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
                 } else {
                     currentMode = ShareMode.CAMERA_FRONT
                     updateDeviceSource(ShareMode.CAMERA_FRONT)
-                    Log.d(TAG, "startStreaming: standby mode, default source=camera_front")
+                    Log.d(TAG, "startStreaming standby mode: camera_front")
                 }
 
                 startResetPolling()
@@ -209,21 +203,13 @@ class WebRTCClient(
 
         postMain {
             cancelStandbyDispose()
-            isSwitching = true
-            try {
-                // Tutup PC lama dulu agar VideoTrack tidak crash saat capturer dibuang
-                closePeerConnectionSafely()
-                disposeCameraCapturer()
-                disposeScreenCapturer()
-                currentMode = ShareMode.SCREEN
-                startCapturerForMode(ShareMode.SCREEN)
-                createNewConnection(withDelay = false)
-                updateDeviceSource(ShareMode.SCREEN)
-                Log.d(TAG, "updateScreenIntent: screen active")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch to screen via new intent", e)
-            } finally {
-                isSwitching = false
+            if (isSwitching) {
+                Log.d(TAG, "updateScreenIntent: already switching, posting delayed")
+                Handler(Looper.getMainLooper()).postDelayed({
+                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
+                }, 500)
+            } else {
+                safeSwitchCapturerAndPC(ShareMode.SCREEN)
             }
         }
     }
@@ -244,16 +230,25 @@ class WebRTCClient(
                     val wasScreen = (currentMode == ShareMode.SCREEN)
                     disposeAllCapturers()
                     screenCaptureIntent = null
-                    if (wasScreen) {
-                        try {
-                            context.stopService(Intent(context, ScreenProjectionService::class.java))
-                        } catch (_: Exception) {}
-                    }
+                    if (wasScreen) dropProjectionFgsType()
                 }
             }
         }
         standbyDisposeRunnable = r
         Handler(Looper.getMainLooper()).postDelayed(r, graceMs)
+    }
+
+    private fun dropProjectionFgsType() {
+        try {
+            val intent = Intent(context, ScreenShareService::class.java).apply {
+                putExtra("DROP_PROJECTION", true)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        } catch (_: Exception) {}
     }
 
     private fun closePeerConnectionSafely() {
@@ -271,7 +266,14 @@ class WebRTCClient(
         try { audioSource?.dispose() } catch (_: Exception) {}
         audioSource = null
 
+        val oldVideoSender = videoSender
+        if (oldVideoSender != null) {
+            try { oldVideoSender.track()?.setEnabled(false) } catch (_: Exception) {}
+            try { peerConnection?.removeTrack(oldVideoSender) } catch (_: Exception) {}
+            try { oldVideoSender.track()?.dispose() } catch (_: Exception) {}
+        }
         videoSender = null
+
         val pc = peerConnection
         peerConnection = null
         try { pc?.close() } catch (_: Exception) {}
@@ -282,6 +284,11 @@ class WebRTCClient(
         parentRequestedStream = false
         postMain {
             closePeerConnectionSafely()
+            if (currentMode == ShareMode.SCREEN || currentMode == ShareMode.CAMERA_FRONT || currentMode == ShareMode.CAMERA_BACK) {
+                if (currentMode == ShareMode.SCREEN) {
+                    dropProjectionFgsType()
+                }
+            }
             scheduleStandbyDispose(graceMs)
         }
     }
@@ -296,7 +303,7 @@ class WebRTCClient(
             return
         }
         awaitingScreenPermission = true
-        Log.d(TAG, "Launching ScreenPermissionActivity")
+        Log.d(TAG, "Launching ScreenPermissionActivity (camera untouched until consent)")
         try {
             val intent = Intent(context, ScreenPermissionActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -316,10 +323,6 @@ class WebRTCClient(
         parentRequestedStream = true
         postMain {
             cancelStandbyDispose()
-
-            // Selalu bangun PC baru dengan aman
-            closePeerConnectionSafely()
-
             when (currentMode) {
                 ShareMode.SCREEN -> {
                     if (screenCapturer != null && restoreScreenCapturer()) {
@@ -327,27 +330,21 @@ class WebRTCClient(
                         updateDeviceSource(ShareMode.SCREEN)
                     } else if (screenCaptureIntent != null) {
                         try {
-                            disposeCameraCapturer()
-                            disposeScreenCapturer()
-                            startCapturerForMode(ShareMode.SCREEN)
-                            createNewConnection(withDelay = false)
-                            updateDeviceSource(ShareMode.SCREEN)
+                            safeSwitchCapturerAndPC(ShareMode.SCREEN)
                         } catch (e: Exception) {
-                            Log.e(TAG, "wake screen with stored intent failed", e)
+                            Log.e(TAG, "wake screen stored intent failed", e)
                             screenCaptureIntent = null
-                            disposeScreenCapturer()
                             requestScreenPermission()
                         }
                     } else {
-                        disposeCameraCapturer()
-                        disposeScreenCapturer()
                         requestScreenPermission()
                     }
                 }
                 ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
                     try {
-                        if (cameraCapturer != null) disposeCameraCapturer()
-                        startCapturerForMode(currentMode)
+                        if (videoSource == null) {
+                            startCapturerForMode(currentMode)
+                        }
                         createNewConnection(withDelay = false)
                         updateDeviceSource(currentMode)
                     } catch (e: Exception) {
@@ -525,9 +522,6 @@ class WebRTCClient(
             audioDeviceModule = null
             try { eglBase?.release() } catch (_: Exception) {}
             eglBase = null
-            try {
-                context.stopService(Intent(context, ScreenProjectionService::class.java))
-            } catch (_: Exception) {}
         }
         try { executor.shutdownNow() } catch (_: Exception) {}
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
@@ -538,6 +532,62 @@ class WebRTCClient(
         try { signalingClient.connectionPool.evictAll() } catch (_: Exception) {}
         try { commandClient.dispatcher.cancelAll() } catch (_: Exception) {}
         try { commandClient.connectionPool.evictAll() } catch (_: Exception) {}
+    }
+
+    private fun stopScreenCapturerOnly() {
+        screenCapturerGeneration++
+        isScreenCapturerRunning = false
+        try { screenCapturer?.stopCapture() } catch (_: Exception) {}
+    }
+
+    private fun disposeScreenCapturerDelayed(delayMs: Long = 400L) {
+        screenCapturerGeneration++
+        val capturer = screenCapturer
+        val source = screenVideoSource
+        val helper = screenSurfaceTextureHelper
+
+        if (videoCapturer === capturer) videoCapturer = null
+        if (videoSource === source) videoSource = null
+        if (surfaceTextureHelper === helper) surfaceTextureHelper = null
+
+        screenCapturer = null
+        screenVideoSource = null
+        screenSurfaceTextureHelper = null
+        isScreenCapturerRunning = false
+
+        if (capturer == null && source == null && helper == null) return
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            try { capturer?.dispose() } catch (_: Exception) {}
+            try { source?.dispose() } catch (_: Exception) {}
+            try { helper?.dispose() } catch (_: Exception) {}
+        }, delayMs)
+    }
+
+    private fun stopCameraCapturerOnly() {
+        try { cameraCapturer?.stopCapture() } catch (_: Exception) {}
+    }
+
+    private fun disposeCameraCapturerDelayed(delayMs: Long = 400L) {
+        val capturer = cameraCapturer
+        val source = cameraVideoSource
+        val helper = cameraSurfaceTextureHelper
+
+        if (videoCapturer === capturer) videoCapturer = null
+        if (videoSource === source) videoSource = null
+        if (surfaceTextureHelper === helper) surfaceTextureHelper = null
+
+        cameraCapturer = null
+        cameraVideoSource = null
+        cameraSurfaceTextureHelper = null
+
+        if (capturer == null && source == null && helper == null) return
+
+        Handler(Looper.getMainLooper()).postDelayed({
+            try { capturer?.dispose() } catch (_: Exception) {}
+            try { source?.dispose() } catch (_: Exception) {}
+            try { helper?.dispose() } catch (_: Exception) {}
+        }, delayMs)
     }
 
     private fun disposeScreenCapturer() {
@@ -620,7 +670,11 @@ class WebRTCClient(
                         override fun onStop() {
                             if (myGeneration != screenCapturerGeneration) return
                             Log.d(TAG, "MediaProjection stopped externally")
-                            postMain { disposeScreenCapturer() }
+                            postMain {
+                                stopScreenCapturerOnly()
+                                disposeScreenCapturerDelayed()
+                                dropProjectionFgsType()
+                            }
                         }
                     })
                 }
@@ -702,58 +756,78 @@ class WebRTCClient(
         return true
     }
 
-    private fun switchSource(mode: ShareMode) {
-        if (isSwitching) return
-        if (mode == currentMode && videoSource != null && peerConnection != null) return
-
+    private fun safeSwitchCapturerAndPC(targetMode: ShareMode) {
         isSwitching = true
-        parentRequestedStream = true
         postMain {
             try {
                 cancelStandbyDispose()
 
-                // Tutup PC lama terlebih dahulu (mencegah native crash saat capturer di-dispose)
+                // 1. Tutup PC & track lama terlebih dahulu (tanpa dispose capturer sinkron)
                 closePeerConnectionSafely()
 
-                when (mode) {
-                    ShareMode.SCREEN -> {
-                        disposeCameraCapturer()
-                        if (screenCapturer != null && restoreScreenCapturer()) {
-                            createNewConnection(withDelay = false)
-                            updateDeviceSource(ShareMode.SCREEN)
-                        } else if (screenCaptureIntent != null) {
-                            try {
-                                disposeScreenCapturer()
-                                startCapturerForMode(ShareMode.SCREEN)
-                                createNewConnection(withDelay = false)
-                                updateDeviceSource(ShareMode.SCREEN)
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Start screen with stored intent failed", e)
-                                screenCaptureIntent = null
-                                disposeScreenCapturer()
-                                requestScreenPermission()
-                            }
-                        } else {
-                            disposeScreenCapturer()
-                            requestScreenPermission()
-                        }
-                    }
-                    ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
-                        disposeScreenCapturer()
-                        screenCaptureIntent = null
-                        try {
-                            context.stopService(Intent(context, ScreenProjectionService::class.java))
-                        } catch (_: Exception) {}
-                        if (cameraCapturer != null) disposeCameraCapturer()
-                        startCapturerForMode(mode)
-                        createNewConnection(withDelay = false)
-                        updateDeviceSource(mode)
-                    }
+                // 2. Hentikan capture lama (stopCapture aman; dispose ditunda 400ms)
+                if (targetMode == ShareMode.SCREEN) {
+                    stopCameraCapturerOnly()
+                    disposeCameraCapturerDelayed(400L)
+                    stopScreenCapturerOnly()
+                    disposeScreenCapturerDelayed(400L)
+                } else {
+                    stopScreenCapturerOnly()
+                    disposeScreenCapturerDelayed(400L)
+                    dropProjectionFgsType()
+                    stopCameraCapturerOnly()
+                    disposeCameraCapturerDelayed(400L)
                 }
+
+                // 3. Tunggu thread native selesai release baru start capturer baru + PC baru
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        if (!parentRequestedStream) {
+                            Log.d(TAG, "safeSwitch: parent no longer requesting, abort")
+                            return@postDelayed
+                        }
+                        startCapturerForMode(targetMode)
+                        createNewConnection(withDelay = false)
+                        updateDeviceSource(targetMode)
+                        Log.d(TAG, "safeSwitchCapturerAndPC: switched to ${targetMode.wireName}")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "safeSwitch start capturer failed", e)
+                    } finally {
+                        isSwitching = false
+                    }
+                }, 450L)
             } catch (e: Exception) {
-                Log.e(TAG, "Failed to switch to ${mode.wireName}", e)
-            } finally {
+                Log.e(TAG, "safeSwitch outer failed", e)
                 isSwitching = false
+            }
+        }
+    }
+
+    private fun switchSource(mode: ShareMode) {
+        if (isSwitching) return
+        if (mode == currentMode && videoSource != null && peerConnection != null) return
+
+        parentRequestedStream = true
+        cancelStandbyDispose()
+
+        when (mode) {
+            ShareMode.SCREEN -> {
+                if (screenCapturer != null) {
+                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
+                } else if (screenCaptureIntent != null) {
+                    safeSwitchCapturerAndPC(ShareMode.SCREEN)
+                } else {
+                    // JANGAN sentuh kamera/PC saat minta izin!
+                    // Biarkan kamera tetap jalan sampai user klik Start.
+                    requestScreenPermission()
+                }
+            }
+            ShareMode.CAMERA_FRONT, ShareMode.CAMERA_BACK -> {
+                if (currentMode == mode && cameraCapturer != null && peerConnection == null) {
+                    safeSwitchCapturerAndPC(mode)
+                } else {
+                    safeSwitchCapturerAndPC(mode)
+                }
             }
         }
     }
