@@ -61,16 +61,9 @@
             android:screenOrientation="portrait"
             tools:replace="screenOrientation" />
 
-        <!-- Service Standby / Core: TIDAK BOLEH pakai mediaProjection -->
         <service
             android:name=".ScreenShareService"
-            android:foregroundServiceType="dataSync|camera|microphone"
-            android:exported="false" />
-
-        <!-- Service khusus MediaProjection (Android 14+ compliant) -->
-        <service
-            android:name=".ScreenProjectionService"
-            android:foregroundServiceType="mediaProjection"
+            android:foregroundServiceType="dataSync|camera|microphone|mediaProjection"
             android:exported="false" />
 
         <receiver
