@@ -126,6 +126,20 @@ class WebRTCClient(
         Handler(Looper.getMainLooper()).post(block)
     }
 
+    // ==========================================
+    // AUDIO CONSTRAINTS (dipakai di 2 tempat)
+    // ==========================================
+    private fun buildAudioConstraints(): MediaConstraints {
+        return MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googTypingNoiseDetection", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("googAudioMirroring", "false"))
+        }
+    }
+
     fun startStreaming(intent: Intent) {
         this.screenCaptureIntent = intent
         postMain {
@@ -138,10 +152,12 @@ class WebRTCClient(
 
                 val adm = try {
                     JavaAudioDeviceModule.builder(context)
-                        .setAudioSource(MediaRecorder.AudioSource.MIC)
+                        // VOICE_COMMUNICATION → aktifkan AEC/NS/AGC hardware Android
+                        .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
                         .setSampleRate(48000)
-                        .setUseHardwareAcousticEchoCanceler(false)
-                        .setUseHardwareNoiseSuppressor(false)
+                        // Aktifkan hardware AEC/NS kalau perangkat mendukung
+                        .setUseHardwareAcousticEchoCanceler(true)
+                        .setUseHardwareNoiseSuppressor(true)
                         .setUseLowLatency(false)
                         .createAudioDeviceModule()
                 } catch (e: Exception) {
@@ -287,12 +303,7 @@ class WebRTCClient(
         try {
             try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Exception) {}
 
-            val audioConstraints = MediaConstraints().apply {
-                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
-                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
-                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            }
+            val audioConstraints = buildAudioConstraints()
             val newSource = factory.createAudioSource(audioConstraints)
             val newTrack = factory.createAudioTrack("audio0", newSource)
             newTrack.setEnabled(true)
@@ -332,8 +343,6 @@ class WebRTCClient(
                 override fun onRecordingConfigChanged(
                     configs: MutableList<AudioRecordingConfiguration>?
                 ) {
-                    // Gunakan reflection karena getClientPackageName() adalah @SystemApi
-                    // (hidden API) yang tidak boleh diakses langsung oleh SDK publik.
                     val myPkg = context.packageName
                     val hasOther = configs?.any { cfg ->
                         val pkg = getClientPackageNameSafe(cfg)
@@ -342,14 +351,10 @@ class WebRTCClient(
                                 !pkg.startsWith("android") &&
                                 !pkg.startsWith("com.android")
                         } else {
-                            // Fallback: kalau reflection diblokir hidden API restriction,
-                            // anggap "other recording" kalau sumbernya bukan punya kita.
                             val src = cfg.clientAudioSource
                             val isSystemSource =
                                 src == MediaRecorder.AudioSource.VOICE_CALL ||
                                     src == MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                            // Kalau kita sendiri sedang aktif merekam pakai MIC,
-                            // jangan salah mengira itu app lain.
                             val weAreRecordingMic =
                                 audioSource != null &&
                                     src == MediaRecorder.AudioSource.MIC
@@ -367,11 +372,6 @@ class WebRTCClient(
         }
     }
 
-    /**
-     * Reflection helper untuk getClientPackageName() — @SystemApi,
-     * tidak tersedia di SDK stub publik. Bisa return null jika
-     * hidden API restriction memblokir.
-     */
     private fun getClientPackageNameSafe(config: AudioRecordingConfiguration): String? {
         return try {
             val m = AudioRecordingConfiguration::class.java
@@ -806,12 +806,7 @@ class WebRTCClient(
 
             if (audioEnabled && !autoPaused) {
                 try {
-                    val audioConstraints = MediaConstraints().apply {
-                        mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-                        mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-                    }
+                    val audioConstraints = buildAudioConstraints()
                     val newAudioSource = factory.createAudioSource(audioConstraints)
                     val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
                     newAudioTrack.setEnabled(true)
@@ -891,7 +886,8 @@ class WebRTCClient(
         }
 
         val fmtpPrefix = "a=fmtp:$opusPayload "
-        val newFmtp = "$fmtpPrefix minptime=10;useinbandfec=1;maxaveragebitrate=64000;stereo=0;usedtx=0"
+        // Bitrate 128k, fullband mono, FEC on, DTX off, ptime 20ms
+        val newFmtp = "a=fmtp:$opusPayload minptime=10;useinbandfec=1;maxaveragebitrate=128000;stereo=0;usedtx=0;ptime=20"
 
         for (line in lines) {
             if (line.startsWith(fmtpPrefix)) {
@@ -920,11 +916,11 @@ class WebRTCClient(
             val ap = audioSender?.parameters
             if (ap != null && !ap.encodings.isNullOrEmpty()) {
                 ap.encodings.forEach { enc ->
-                    enc.maxBitrateBps = 64_000
-                    enc.minBitrateBps = 32_000
+                    enc.maxBitrateBps = 128_000
+                    enc.minBitrateBps = 64_000
                 }
                 audioSender?.setParameters(ap)
-                Log.d(TAG, "Audio bitrate set: 64kbps")
+                Log.d(TAG, "Audio bitrate set: 128kbps")
             }
         } catch (e: Exception) {
             Log.e(TAG, "applyBitrate error", e)
