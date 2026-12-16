@@ -118,7 +118,7 @@ class WebRTCClient(
 
     // === RESET THROTTLE ===
     @Volatile private var lastResetAtMs: Long = 0L
-    private val RESET_MIN_INTERVAL_MS = 15_000L   // minimal 15 detik antara reset
+    private val RESET_MIN_INTERVAL_MS = 15_000L
     private var resetCount: Int = 0
 
     private fun postMain(block: () -> Unit) {
@@ -732,8 +732,7 @@ class WebRTCClient(
         peerConnection?.createOffer(object : SdpObserver {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
-                // Tidak modify SDP — biarkan WebRTC pakai default Opus config
-                // (default sudah minptime=10;useinbandfec=1 — bagus untuk voice).
+                // Tidak modify SDP — biar WebRTC pakai default Opus config
                 val enhancedSdp = sdp
                 peerConnection?.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
@@ -771,7 +770,7 @@ class WebRTCClient(
             val ap = audioSender?.parameters
             if (ap != null && !ap.encodings.isNullOrEmpty()) {
                 ap.encodings.forEach { enc ->
-                    enc.maxBitrateBps = 64_000      // 64kbps cukup untuk Opus voice
+                    enc.maxBitrateBps = 64_000
                     enc.minBitrateBps = 32_000
                 }
                 audioSender?.setParameters(ap)
@@ -802,10 +801,11 @@ class WebRTCClient(
                                             Log.d(TAG, "Reset ignored (throttled, ${now - lastResetAtMs}ms since last)")
                                             return
                                         }
-                                        // Cek apakah PC masih sehat
-                                        val iceState = peerConnection?.iceConnectionState
-                                        val healthy = iceState == PeerConnection.IceConnectionState.CONNECTED ||
-                                            iceState == PeerConnection.IceConnectionState.COMPLETED
+                                        // ✅ FIX: pakai () karena ini method Java, bukan property
+                                        val iceState = peerConnection?.iceConnectionState()
+                                        val healthy =
+                                            iceState == PeerConnection.IceConnectionState.CONNECTED ||
+                                                iceState == PeerConnection.IceConnectionState.COMPLETED
                                         if (healthy) {
                                             Log.d(TAG, "Reset ignored — PC healthy ($iceState)")
                                             return
