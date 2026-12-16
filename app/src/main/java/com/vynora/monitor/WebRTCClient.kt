@@ -202,11 +202,6 @@ class WebRTCClient(
     // ==========================================
     // AUDIO MUTE / UNMUTE — FULL RELEASE
     // ==========================================
-    /**
-     * Called by parent mute/unmute command.
-     * - Mute: dispose AudioSource (releases mic), renegotiate
-     * - Unmute: recreate AudioSource (reacquires mic), renegotiate
-     */
     fun setAudioEnabled(enabled: Boolean) {
         if (audioEnabled == enabled) return
         audioEnabled = enabled
@@ -215,7 +210,6 @@ class WebRTCClient(
         postMain {
             try {
                 if (enabled) {
-                    // Only reacquire if not auto-paused
                     if (!autoPaused) {
                         enableAudioInternal()
                     } else {
@@ -232,10 +226,6 @@ class WebRTCClient(
 
     fun isAudioEnabled(): Boolean = audioEnabled
 
-    /**
-     * Dispose AudioSource → AudioRecord released → mic free for other apps.
-     * NO audioSource.setEnabled() — that method doesn't exist.
-     */
     private fun disableAudioInternal() {
         if (isAudioTransitioning) {
             Log.d(TAG, "disableAudio: skipped (transitioning)")
@@ -248,10 +238,8 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-            // 1. Mute at ADM (safety — silence if AudioRecord still active)
             try { audioDeviceModule?.setMicrophoneMute(true) } catch (_: Exception) {}
 
-            // 2. Remove track from PC
             val sender = audioSender
             if (sender != null) {
                 try {
@@ -263,28 +251,21 @@ class WebRTCClient(
             }
             audioSender = null
 
-            // 3. Dispose AudioTrack (stops sending)
             try { audioTrack?.setEnabled(false) } catch (_: Exception) {}
             try { audioTrack?.dispose() } catch (_: Exception) {}
             audioTrack = null
 
-            // 4. Dispose AudioSource (releases AudioRecord → releases mic)
-            //    NOTE: AudioSource has NO setEnabled() — dispose is the only way
             try { audioSource?.dispose() } catch (_: Exception) {}
             audioSource = null
 
             Log.d(TAG, "Audio disabled — mic released")
 
-            // 5. Renegotiate (SDP without audio)
             createOffer()
         } finally {
             isAudioTransitioning = false
         }
     }
 
-    /**
-     * Create new AudioSource (reacquires mic) + AudioTrack + add to PC.
-     */
     private fun enableAudioInternal() {
         if (isAudioTransitioning) {
             Log.d(TAG, "enableAudio: skipped (transitioning)")
@@ -304,10 +285,8 @@ class WebRTCClient(
 
         isAudioTransitioning = true
         try {
-            // 1. Unmute ADM
             try { audioDeviceModule?.setMicrophoneMute(false) } catch (_: Exception) {}
 
-            // 2. Create new source + track
             val audioConstraints = MediaConstraints().apply {
                 mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "false"))
                 mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "false"))
@@ -316,17 +295,14 @@ class WebRTCClient(
             }
             val newSource = factory.createAudioSource(audioConstraints)
             val newTrack = factory.createAudioTrack("audio0", newSource)
-            // NOTE: newSource has NO setEnabled() — it's active by default
             newTrack.setEnabled(true)
 
             audioSource = newSource
             audioTrack = newTrack
 
-            // 3. Add to peer connection
             audioSender = pc.addTrack(newTrack, listOf("stream0"))
             Log.d(TAG, "Audio track recreated and added: id=${newTrack.id()}")
 
-            // 4. Renegotiate (SDP with audio)
             createOffer()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to reacquire audio", e)
@@ -356,11 +332,29 @@ class WebRTCClient(
                 override fun onRecordingConfigChanged(
                     configs: MutableList<AudioRecordingConfiguration>?
                 ) {
-                    val hasOther = configs?.any {
-                        it.clientPackageName != null &&
-                        it.clientPackageName != context.packageName &&
-                        !it.clientPackageName.startsWith("android") &&
-                        !it.clientPackageName.startsWith("com.android")
+                    // Gunakan reflection karena getClientPackageName() adalah @SystemApi
+                    // (hidden API) yang tidak boleh diakses langsung oleh SDK publik.
+                    val myPkg = context.packageName
+                    val hasOther = configs?.any { cfg ->
+                        val pkg = getClientPackageNameSafe(cfg)
+                        if (pkg != null) {
+                            pkg != myPkg &&
+                                !pkg.startsWith("android") &&
+                                !pkg.startsWith("com.android")
+                        } else {
+                            // Fallback: kalau reflection diblokir hidden API restriction,
+                            // anggap "other recording" kalau sumbernya bukan punya kita.
+                            val src = cfg.clientAudioSource
+                            val isSystemSource =
+                                src == MediaRecorder.AudioSource.VOICE_CALL ||
+                                    src == MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                            // Kalau kita sendiri sedang aktif merekam pakai MIC,
+                            // jangan salah mengira itu app lain.
+                            val weAreRecordingMic =
+                                audioSource != null &&
+                                    src == MediaRecorder.AudioSource.MIC
+                            !isSystemSource && !weAreRecordingMic
+                        }
                     } ?: false
                     handleOtherRecordingChange(hasOther)
                 }
@@ -370,6 +364,22 @@ class WebRTCClient(
             Log.d(TAG, "Auto-release monitoring started (API 29+)")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start auto-release monitoring", e)
+        }
+    }
+
+    /**
+     * Reflection helper untuk getClientPackageName() — @SystemApi,
+     * tidak tersedia di SDK stub publik. Bisa return null jika
+     * hidden API restriction memblokir.
+     */
+    private fun getClientPackageNameSafe(config: AudioRecordingConfiguration): String? {
+        return try {
+            val m = AudioRecordingConfiguration::class.java
+                .getDeclaredMethod("getClientPackageName")
+            m.isAccessible = true
+            m.invoke(config) as? String
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -383,7 +393,6 @@ class WebRTCClient(
     }
 
     private fun handleOtherRecordingChange(otherAppRecording: Boolean) {
-        // Called from callback thread — read flags safely
         if (!audioEnabled) return
         if (isSwitching || isAudioTransitioning) return
 
@@ -394,7 +403,6 @@ class WebRTCClient(
         } else if (!otherAppRecording && autoPaused) {
             Log.d(TAG, "Auto-resume: other app stopped — reacquiring mic")
             autoPaused = false
-            // Only reacquire if parent hasn't muted
             if (audioEnabled) {
                 postMain { enableAudioInternal() }
             }
@@ -796,7 +804,6 @@ class WebRTCClient(
                 }
             }
 
-            // Audio — only add if audioEnabled and not auto-paused
             if (audioEnabled && !autoPaused) {
                 try {
                     val audioConstraints = MediaConstraints().apply {
@@ -807,7 +814,6 @@ class WebRTCClient(
                     }
                     val newAudioSource = factory.createAudioSource(audioConstraints)
                     val newAudioTrack = factory.createAudioTrack("audio0", newAudioSource)
-                    // NOTE: newAudioSource has NO setEnabled — active by default
                     newAudioTrack.setEnabled(true)
                     audioSource = newAudioSource
                     audioTrack = newAudioTrack
@@ -990,7 +996,6 @@ class WebRTCClient(
     }
 
     private fun startPollingAnswer() {
-        // Cancel existing, start fresh — so new offers get fresh polling
         try { answerExecutor?.shutdownNow() } catch (_: Exception) {}
         answerExecutor = null
 
